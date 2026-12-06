@@ -140,3 +140,6 @@
 [data-category="retrospective"] {
   --category-color: var(--color-signal-note);
 }
+[data-category="dev-tip"] {
+  --category-color: var(--color-signal-resolved);
+}

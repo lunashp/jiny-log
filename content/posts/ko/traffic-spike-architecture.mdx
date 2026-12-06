@@ -1,0 +1,132 @@
+---
+title: "트래픽이 몰릴 때 서버가 뻗는 이유와 막는 아키텍처 3가지"
+description: "트래픽이 몰릴 때 503과 타임아웃으로 번지는 재시도 폭풍, 커넥션 풀 고갈, 캐시 스탬피드 세 가지 패턴과 각각의 방어 수단을 코드로 정리한다."
+summary: "피크 트래픽 장애는 대부분 재시도 폭풍, N+1로 인한 커넥션 풀 고갈, 같은 TTL이 한꺼번에 만료되는 캐시 스탬피드에서 시작한다. 호출 타임아웃과 백오프·지터, 풀 상한과 배치 조회, TTL 지터와 singleflight로 실패가 연쇄되는 경로를 먼저 끊는다."
+date: "2026-12-06"
+draft: false
+tags: ["architecture", "backend", "redis", "postgresql", "performance"]
+category: "dev-tip"
+canonical: "https://velog.io/@lunashp/트래픽이-몰릴-때-서버가-뻗는-이유와-막는-아키텍처-3가지"
+---
+
+평소에는 잘 돌아가던 API가 트래픽이 몰리는 순간 갑자기 503을 뱉거나 전체 타임아웃으로 이어지는 경우가 있다. 원인을 뜯어보면 대부분 아래 세 가지 패턴 중 하나에 걸려 있다.
+
+## 1. 재시도 폭풍 (Retry Storm)
+
+외부 API나 내부 마이크로서비스를 호출할 때 타임아웃 없이 재시도를 걸어 두면, 이미 느려진 서버에 요청이 곱절로 쌓인다. 예를 들어 200개 클라이언트가 동시에 실패하고 각각 3번씩 재시도하면, 서버 입장에서는 순간적으로 600개 이상의 요청을 받게 된다.
+
+### 해결: 호출별 타임아웃 + Exponential Backoff & Jitter
+
+호출마다 상한 시간을 끊어 주고, 재시도 간격을 지수적으로 늘린 뒤 무작위 지연(Jitter)을 섞어 동시 재시도를 분산해야 한다.
+
+```ts
+async function fetchWithTimeout(url: string, timeoutMs = 3000) {
+  return fetch(url, {
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+}
+
+async function fetchWithBackoff(url: string, maxRetries = 3) {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await fetchWithTimeout(url, 3000);
+      if (res.ok || res.status < 500) return res;
+    } catch (err) {
+      if (attempt === maxRetries) throw err;
+    }
+
+    const baseDelay = 1000 * 2 ** attempt; // 1s -> 2s -> 4s
+    const jitter = Math.random() * 300;
+    await new Promise((r) => setTimeout(r, baseDelay + jitter));
+  }
+  throw new Error("Max retries exceeded");
+}
+```
+
+- `AbortSignal.timeout(3000)`은 3초 안에 응답이 없으면 즉시 `TimeoutError`로 요청을 중단한다.
+- `4xx` 클라이언트 오류는 재시도해도 결과가 같으므로 `5xx`나 네트워크 타임아웃일 때만 재시도한다.
+
+## 2. 커넥션 풀 고갈 (N+1 · Pool Exhaustion)
+
+게시글 목록 20개를 조회한 뒤 각 게시글의 댓글을 반복문으로 조회하면 총 21번의 쿼리가 나간다. 트래픽이 몰릴 때 이런 N+1 쿼리가 DB 커넥션을 오래 붙잡고 있으면, 커넥션 풀이 꽉 차서 전혀 상관없는 로그인·결제 API까지 함께 대기하다 타임아웃이 난다.
+
+### 해결: JOIN·배치 조회 + 풀 상한·대기 제한
+
+먼저 쿼리 수를 줄이고, 커넥션 풀에는 최대 연결 수와 대기 시간 상한을 걸어 장애가 전파되지 않게 막는다.
+
+```sql
+-- N+1 대신 JOIN 또는 IN 배치 조회로 1~2회로 축소
+SELECT p.id, p.title, c.id AS comment_id, c.body
+FROM posts p
+LEFT JOIN comments c ON c.post_id = p.id
+WHERE p.id IN (1, 2, 3);
+```
+
+```ts
+// node-postgres (pg) 예시
+import { Pool } from "pg";
+
+export const pool = new Pool({
+  max: 10, // 프로세스당 최대 커넥션 수
+  connectionTimeoutMillis: 3000, // 빈 커넥션 대기 상한 (초과 시 빠른 실패)
+  idleTimeoutMillis: 30000,
+});
+```
+
+드라이버마다 옵션 이름은 다르지만 역할은 같다.
+
+- **pg (PostgreSQL)**: `max`, `connectionTimeoutMillis`
+- **mysql2**: `connectionLimit`, `waitForConnections`, `queueLimit`
+- **Prisma**: `connection_limit`, `pool_timeout`
+
+## 3. 캐시 스탬피드 (Cache Stampede)
+
+인기 데이터의 Redis 캐시 TTL이 만료되는 바로 그 순간, 수천 개의 요청이 캐시 미스를 겪고 동시에 DB로 몰린다. DB CPU가 100%까지 치솟고 응답이 밀리면, 앞단 요청들이 타임아웃 후 다시 재시도하면서 장애가 증폭된다.
+
+### 해결: TTL Jitter + Singleflight
+
+만료 시각을 분산하고, 같은 키에 대한 캐시 갱신은 한 요청만 수행하도록 합친다.
+
+```ts
+// 1. TTL에 랜덤 지터를 더해 동시 만료 방지
+const baseTtl = 300;
+const jitter = Math.floor(Math.random() * 60); // 300~359초 분산
+await redis.set(cacheKey, JSON.stringify(data), "EX", baseTtl + jitter);
+```
+
+```ts
+// 2. Singleflight 패턴: 동일 키 동시 조회를 하나의 Promise로 병합
+const inFlight = new Map<string, Promise<unknown>>();
+
+async function getCachedOrFetch<T>(key: string, fetcher: () => Promise<T>): Promise<T> {
+  const cached = await redis.get(key);
+  if (cached) return JSON.parse(cached) as T;
+
+  if (!inFlight.has(key)) {
+    const promise = fetcher()
+      .then(async (data) => {
+        const ttl = 300 + Math.floor(Math.random() * 60);
+        await redis.set(key, JSON.stringify(data), "EX", ttl);
+        return data;
+      })
+      .finally(() => {
+        inFlight.delete(key);
+      });
+    inFlight.set(key, promise);
+  }
+
+  return inFlight.get(key) as Promise<T>;
+}
+```
+
+분산 환경(여러 인스턴스)이라면 `inFlight` 맵 대신 Redis 분산 락(`SET key value NX PX 3000`)이나 백그라운드 조기 갱신(Probabilistic Early Expiration)을 함께 쓰는 편이 안전하다.
+
+## 정리
+
+| 장애 패턴 | 핵심 원인 | 방어 수단 |
+| --- | --- | --- |
+| 재시도 폭풍 | 타임아웃 부재·무한 재시도 | `AbortSignal.timeout()` + Backoff·Jitter |
+| 커넥션 풀 고갈 | N+1 쿼리·무제한 대기 | `JOIN`·배치 조회 + `max`·대기 상한 |
+| 캐시 스탬피드 | 동일 TTL 동시 만료 | TTL Jitter + Singleflight |
+
+세 가지 모두 **"실패가 연쇄적으로 커지는 경로를 미리 끊는다"**는 같은 원리다. 서비스 규모가 커지기 전에 타임아웃, 풀 대기 상한, 캐시 만료 분산 세 가지만 점검해 두어도 피크 트래픽에서의 돌발 장애를 크게 줄일 수 있다.

@@ -50,7 +50,8 @@
     "troubleshooting": "트러블슈팅",
     "insight": "인사이트",
     "note": "노트",
-    "retrospective": "회고"
+    "retrospective": "회고",
+    "dev-tip": "Dev Tip"
   },
   "locale": {
     "switchTo": "English로 보기",

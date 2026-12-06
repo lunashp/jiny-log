@@ -4,8 +4,8 @@
 > 여기 정의된 frontmatter 스키마·파일 경로·슬러그 규칙을 양쪽이 동일하게 구현한다.
 > 한쪽만 바꾸면 발행이 조용히 깨진다. **변경 시 반드시 양쪽 저장소를 함께 수정**한다.
 
-- 계약 버전: `1.0.0`
-- 최종 수정: 2026-08-17
+- 계약 버전: `1.1.0`
+- 최종 수정: 2026-12-06
 - 소비자: `blog-publisher` (쓰기), `jiny-log` (읽기·렌더링)
 
 ---
@@ -93,7 +93,7 @@ export const PostFrontmatterSchema = z.object({
   updated:     z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   summary:     z.string().max(500).optional(),
   tags:        z.array(z.string().regex(/^[a-z0-9-]+$/)).max(8).default([]),
-  category:    z.enum(["troubleshooting", "insight", "note", "retrospective"]).optional(),
+  category:    z.enum(["troubleshooting", "insight", "note", "retrospective", "dev-tip"]).optional(),
   canonical:   z.string().url().optional(),
   series:      z.string().optional(),
   related:     z.array(Slug).max(5).default([]),   // 관련 글 슬러그 — 임의 문자열 아님
@@ -120,7 +120,7 @@ export const PostFrontmatterSchema = z.object({
 | `updated` | ➖ | **서버 자동** | `update_post` 호출 시 서버가 오늘 날짜로 각인. **호출자가 보낸 값은 무시**한다 |
 | `summary` | ➖ | 작성자 | 본문 상단에 렌더링되는 TL;DR. GEO 핵심 자산 — 2~4문장, 그 자체로 완결된 답이어야 한다. `description` 과 별개 |
 | `tags` | ➖ | 작성자 | 소문자 kebab-case. 최대 8개 |
-| `category` | ➖ | 작성자 | 열거형 4종 고정. 자유 문자열 금지 |
+| `category` | ➖ | 작성자 | 열거형 5종 고정. 자유 문자열 금지 |
 | `canonical` | ➖ | 작성자 | 타 플랫폼 교차 게시 시에만 |
 | `series` | ➖ | 작성자 | 시리즈 식별자 (kebab-case 권장). **v1 에서는 렌더되지 않는다** — 값만 보관 |
 | `related` | ➖ | 작성자 | 관련 글 **슬러그** 배열. 존재하지 않는 슬러그는 검증 경고 |

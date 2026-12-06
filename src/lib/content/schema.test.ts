@@ -86,6 +86,12 @@ describe("PostFrontmatterSchema", () => {
     expect(result.success).toBe(false);
   });
 
+  it("dev-tip 은 계약에 포함된 카테고리다", () => {
+    const result = PostFrontmatterSchema.safeParse({ ...valid, category: "dev-tip" });
+
+    expect(result.success).toBe(true);
+  });
+
   it("태그가 9개면 거부한다", () => {
     const result = PostFrontmatterSchema.safeParse({
       ...valid,

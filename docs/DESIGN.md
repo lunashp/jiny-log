@@ -100,6 +100,7 @@
 | `insight` | `signal-resolved` |
 | `note` | `ink-muted` |
 | `retrospective` | `signal-note` |
+| `dev-tip` | `signal-resolved` |
 
 **규칙: `signal-problem` 은 에러·문제·경고 맥락에서만 쓴다.** 그냥 강조하고 싶어서 빨강을 쓰지 않는다. 이 규칙이 깨지면 색의 의미가 죽고 그냥 장식이 된다.
 

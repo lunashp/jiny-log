@@ -6,7 +6,7 @@ import { z } from "zod";
  * ★ 이 파일은 blog-publisher 저장소의 스키마와 반드시 일치해야 한다.
  *   한쪽만 바꾸면 발행이 조용히 깨진다. 변경 시 계약 버전을 올리고 양쪽을 함께 수정할 것.
  */
-export const CONTRACT_VERSION = "1.0.0";
+export const CONTRACT_VERSION = "1.1.0";
 
 export const LOCALES = ["ko", "en"] as const;
 export const DEFAULT_LOCALE = "ko" satisfies (typeof LOCALES)[number];
@@ -16,6 +16,7 @@ export const CATEGORIES = [
   "insight",
   "note",
   "retrospective",
+  "dev-tip",
 ] as const;
 
 export const LocaleSchema = z.enum(LOCALES);

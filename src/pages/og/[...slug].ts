@@ -19,6 +19,7 @@ const CATEGORY_RGB: Record<Category, [number, number, number]> = {
   insight: [26, 138, 156],
   note: [122, 126, 136],
   retrospective: [190, 138, 46],
+  "dev-tip": [26, 138, 156],
 };
 
 const FONT_BASE =
