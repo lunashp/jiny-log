@@ -1,0 +1,128 @@
+---
+title: "무중단 배포인데 왜 502가 뜰까? 다운타임 막는 실전 3가지"
+description: "무중단 배포를 설정했는데도 배포 시점에 502 Bad Gateway가 발생하는 세 가지 원인(SIGTERM 종료 처리, Readiness Probe 분리, Expand-Contract DB 마이그레이션)과 실전 해결 코드를 정리합니다."
+date: "2026-12-10"
+category: "dev-tip"
+tags: ["devops", "kubernetes", "zero-downtime", "graceful-shutdown", "nodejs", "database"]
+draft: false
+---
+
+무중단 배포(Rolling Update)를 걸어 두었는데도 배포할 때마다 간헐적으로 `502 Bad Gateway`가 뜬다면, 트래픽 전환 과정 어딘가에 요청이 끊기는 틈이 남아 있다는 뜻입니다. 새 파드가 뜨고 옛 파드가 내려가는 순서를 보면 대부분 아래 세 곳에서 문제가 생깁니다.
+
+| 원인 | 끊기는 시점 | 해결 핵심 |
+| --- | --- | --- |
+| 종료 신호 무시 | 옛 파드가 요청 처리 중 종료 | `SIGTERM` + `server.close()` + `preStop` |
+| 프로브 미분리 | 준비 안 된 새 파드에 트래픽 유입 | `readinessProbe`와 `livenessProbe` 분리 |
+| 스키마 즉시 변경 | 공존 중인 구버전 파드 쿼리 실패 | Expand → Migrate → Contract 2단계 배포 |
+
+---
+
+## 1. Graceful Shutdown (`SIGTERM` · `preStop`)
+
+쿠버네티스가 파드를 종료할 때 `kubelet`은 `preStop` 훅을 먼저 실행한 뒤 `SIGTERM` 신호를 보내고, `terminationGracePeriodSeconds`(기본 30초)가 지나면 `SIGKILL`로 강제 종료합니다.
+
+애플리케이션이 `SIGTERM`을 받고 즉시 프로세스를 끝내면, 그 순간 처리 중이던 HTTP 요청은 응답을 돌려주지 못한 채 끊기고 로드밸런서는 클라이언트에게 `502`를 반환합니다. 반대로 새 연결 수락은 멈추고 진행 중인 요청만 끝까지 처리한 뒤 종료하도록 코드를 작성해야 합니다.
+
+```ts
+import http from "node:http";
+
+const server = http.createServer(app);
+
+function shutdown(signal: string) {
+  console.log(`${signal} received, closing server...`);
+
+  // 새 연결을 거절하고, 처리 중인 요청이 모두 끝난 뒤 콜백 실행
+  server.close(async (err) => {
+    if (err) {
+      console.error("Error during server close:", err);
+      process.exit(1);
+    }
+
+    await db.end();
+    process.exit(0);
+  });
+
+  // Node.js 18.2+: 유휴 keep-alive 연결만 즉시 정리
+  server.closeIdleConnections();
+}
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
+```
+
+코드만으로는 한 가지 틈이 더 남습니다. 파드 종료가 시작될 때 쿠버네티스의 Service/Endpoint에서 해당 파드 IP가 빠지고 로드밸런서에 전파되기까지 수 초의 지연이 생깁니다. `SIGTERM`이 전파보다 먼저 도착하면 로드밸런서가 여전히 그 파드로 새 요청을 보낼 수 있으므로, `lifecycle.preStop`에 짧은 대기 시간을 두어 엔드포인트 제거가 전파될 시간을 벌어 줍니다.
+
+```yaml
+spec:
+  terminationGracePeriodSeconds: 30
+  containers:
+    - name: api
+      lifecycle:
+        preStop:
+          exec:
+            command: ["sh", "-c", "sleep 5"]
+```
+
+---
+
+## 2. `Readiness Probe` 분리 (`Liveness`와 구분)
+
+쿠버네티스 헬스 체크 프로브는 역할이 다릅니다. 둘을 같은 엔드포인트나 같은 설정으로 묶어 두면 배포 순간에 오류가 납니다.
+
+- **`livenessProbe`**: 프로세스가 응답 불능 상태인지 확인합니다. 실패하면 컨테이너를 재시작합니다.
+- **`readinessProbe`**: 파드가 실제 트래픽을 받을 준비가 됐는지 확인합니다. 실패하면 재시작하지 않고 Service 엔드포인트(로드밸런서)에서 파드를 뺍니다.
+
+DB 커넥션 풀 초기화나 캐시 워밍이 끝나기 전에 `readinessProbe`가 통과해 버리면, 준비가 덜 된 새 파드로 요청이 들어가 502가 발생합니다. 반대로 부하로 잠시 응답이 느려진 파드를 `livenessProbe`로 재시작해 버리면 정상 처리 중이던 요청까지 함께 끊깁니다.
+
+```yaml
+containers:
+  - name: api
+    ports:
+      - containerPort: 8080
+    startupProbe:
+      httpGet:
+        path: /health/live
+        port: 8080
+      failureThreshold: 12
+      periodSeconds: 5
+    livenessProbe:
+      httpGet:
+        path: /health/live
+        port: 8080
+      periodSeconds: 10
+    readinessProbe:
+      httpGet:
+        path: /health/ready
+        port: 8080
+      periodSeconds: 5
+      failureThreshold: 2
+```
+
+초기화가 오래 걸리는 앱이라면 `startupProbe`를 따로 두어 부팅이 끝날 때까지 `livenessProbe` 판정을 미루는 편이 안전합니다. `/health/ready` 핸들러에서는 DB·Redis 같은 필수 의존성 연결 상태와 종료(`SIGTERM` 수신) 여부를 함께 확인해, 종료가 시작되면 즉시 `503`을 반환하도록 구성하면 트래픽 차단이 더 빨라집니다.
+
+---
+
+## 3. DB 스키마 하위 호환 (`Expand-Contract`)
+
+Rolling Update가 진행되는 동안에는 구버전(`v1`) 파드와 신버전(`v2`) 파드가 같은 데이터베이스를 바라보며 동시에 떠 있습니다. 이때 `v2` 배포와 함께 기존 컬럼을 삭제하거나 이름을 바꾸면, 아직 살아 있는 `v1` 파드의 SQL 쿼리가 즉시 실패합니다.
+
+스키마에서 기존 컬럼을 없애거나 변경할 때는 한 번의 배포로 끝내지 않고 **Expand → Migrate → Contract** 패턴으로 최소 두 번의 배포에 나눕니다.
+
+```sql
+-- [배포 1: Expand] 새 컬럼 추가 (NULL 허용, v1/v2 모두 동작)
+ALTER TABLE users ADD COLUMN display_name VARCHAR(100);
+
+-- [백필: Migrate] 기존 데이터 채우기 (배포 1 직후 배치 작업)
+UPDATE users SET display_name = name WHERE display_name IS NULL;
+
+-- [배포 2: Contract] 모든 파드가 v2로 바뀐 뒤 옛 컬럼 삭제
+ALTER TABLE users DROP COLUMN name;
+```
+
+1. **Expand (1차 배포)**: 새 컬럼을 추가하고, 애플리케이션은 구·신 컬럼을 모두 읽고 쓰거나(`dual-write`) 구버전이 영향받지 않도록 호환 코드를 배포합니다.
+2. **Migrate**: 기존 행의 데이터를 새 컬럼으로 채웁니다.
+3. **Contract (2차 배포)**: 트래픽이 완전히 신버전으로 넘어간 것을 확인한 뒤, 다음 배포에서 옛 컬럼을 참조하는 코드와 컬럼 자체를 제거합니다.
+
+---
+
+무중단 배포의 502 오류는 대개 인프라 도구의 문제라기보다 **종료 순서, 트래픽 유입 조건, 버전 공존 구간** 중 하나를 놓쳐서 생깁니다. `SIGTERM` 처리와 `preStop` 대기, `readinessProbe` 분리, 스키마 2단계 배포 세 가지를 맞추면 배포 중 연결 끊김을 대부분 막을 수 있습니다.
