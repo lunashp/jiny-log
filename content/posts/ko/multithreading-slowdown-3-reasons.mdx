@@ -1,0 +1,107 @@
+---
+title: "멀티스레드 넣었는데 더 느려지는 이유 3가지: 컨텍스트 스위칭·락 경합·거짓 공유"
+description: "스레드 수만 늘렸을 때 오히려 성능이 떨어지는 세 가지 원인(Context Switching, Mutex Contention, False Sharing)과 코어 수 기반 풀 사이징, Atomic, 64B 캐시 라인 정렬 해법을 정리합니다."
+date: "2026-12-14"
+category: "dev-tip"
+tags: ["multithreading", "concurrency", "operating-system", "performance", "mutex", "false-sharing", "dev-tip"]
+draft: false
+---
+
+병목이 보이면 가장 먼저 스레드나 워커를 늘려 보기 쉽습니다. 하지만 CPU 코어 수는 그대로인데 스레드만 무작정 늘리면, 실제 연산 시간보다 스레드를 관리하고 줄 세우는 비용이 커져 오히려 싱글 스레드보다 느려질 수 있습니다.
+
+멀티스레드 성능이 거꾸로 떨어질 때 가장 먼저 점검해야 할 세 가지 원인과 해결 방법을 정리했습니다.
+
+## 1. 컨텍스트 스위칭 (Context Switching)
+
+CPU 코어보다 실행 가능한 스레드가 훨씬 많으면 운영체제는 짧은 시분할(Time Slice)마다 스레드를 번갈아 실행합니다. 이때 현재 스레드의 레지스터, 프로그램 카운터, 스택 포인터를 저장하고 다음 스레드의 상태를 복원해야 합니다. 프로세스 전환이 동반되면 가상 메모리 주소 변환 캐시인 TLB(Translation Lookaside Buffer)까지 비워지거나 재적재됩니다.
+
+CPU 바운드 작업에서 스레드를 코어 수의 몇 배로 열면, 실제 계산 대신 이 전환 작업과 캐시 워밍업만 반복하게 됩니다.
+
+```ts
+import os from 'node:os';
+import { Worker } from 'node:worker_threads';
+
+// 논리 코어 수 확인 (Node.js v19.4+에서는 os.availableParallelism()도 가능)
+const coreCount = os.cpus().length;
+
+// CPU 집약적 작업 풀은 코어 수 기준으로 상한을 둔다
+const poolSize = Math.max(1, coreCount);
+const workers = Array.from({ length: poolSize }, () => new Worker('./cpu-task.js'));
+```
+
+- **CPU 바운드 작업**: 스레드 풀 크기를 논리 코어 수(`os.cpus().length` 또는 `availableParallelism()`) 수준으로 맞춥니다.
+- **I/O 바운드 작업**: 네트워크나 디스크 대기 시간이 길다면 코어 수보다 조금 더 둘 수 있지만, 비동기 논블로킹 I/O를 우선 쓰는 편이 전환 비용이 적습니다.
+
+## 2. 락 경합 (Mutex Contention)
+
+스레드를 여러 개 띄워도 공유 자원을 보호하는 `Mutex` 구간이 넓으면 결국 한 번에 하나의 스레드만 통과할 수 있습니다. 코어가 8개여도 7개는 락 앞에서 대기하고, 락을 획득하고 해제하는 시스템 콜과 대기 큐 관리 비용까지 더해져 싱글 스레드보다 느려집니다.
+
+해법은 두 가지입니다. 락이 감싸는 임계 구역(Critical Section)을 공유 데이터에 접근하는 최소 줄로 줄이거나, 단순 카운터·플래그 갱신이라면 락 대신 CPU 명령어 수준의 `Atomic` 연산을 사용합니다.
+
+```cpp
+#include <atomic>
+#include <mutex>
+
+std::mutex mtx;
+long long shared_total = 0;
+std::atomic<long long> atomic_total{0};
+
+// 나쁜 예: 계산과 로그까지 락 안에 묶어 두면 다른 스레드가 전부 대기한다
+void bad_add(int price) {
+    std::lock_guard<std::mutex> lock(mtx);
+    int discounted = price * 9 / 10; // 공유 자원과 무관한 연산
+    shared_total += discounted;
+}
+
+// 개선 1: 공유 자원을 건드리는 한 줄만 잠그거나
+void scoped_add(int price) {
+    int discounted = price * 9 / 10;
+    std::lock_guard<std::mutex> lock(mtx);
+    shared_total += discounted;
+}
+
+// 개선 2: 단일 변수 누적은 Atomic 연산으로 락 없이 처리한다
+void fast_add(int price) {
+    int discounted = price * 9 / 10;
+    atomic_total.fetch_add(discounted, std::memory_order_relaxed);
+}
+```
+
+## 3. 거짓 공유 (False Sharing)
+
+논리적으로 완전히 다른 두 변수를 서로 다른 스레드가 각각 수정하는데도 성능이 급감하는 경우가 있습니다. CPU 코어는 메모리를 1바이트씩 읽지 않고 보통 64바이트 단위의 캐시 라인(Cache Line)으로 가져옵니다. 서로 다른 두 변수가 메모리상 나란히 배치되어 같은 64B 캐시 라인에 들어가면 문제가 생깁니다.
+
+코어 0이 자기 변수를 수정할 때마다 MESI 같은 캐시 일관성 프로토콜에 의해 코어 1의 해당 캐시 라인 전체가 무효화(Invalidation)됩니다. 반대쪽 코어가 다음 값을 쓰려 할 때도 다시 메모리나 L3 캐시에서 라인을 받아와야 하므로, 두 코어가 서로의 캐시를 계속 지우는 현상이 반복됩니다.
+
+```cpp
+#include <atomic>
+#include <new>
+
+// 나쁜 예: countA와 countB가 같은 64B 캐시 라인에 붙어 있을 가능성이 높다
+struct PackedCounters {
+    std::atomic<long long> countA{0};
+    std::atomic<long long> countB{0};
+};
+
+// 좋은 예: 64바이트 경계로 정렬해 각 변수를 별도 캐시 라인에 배치한다
+struct alignas(64) AlignedCounter {
+    std::atomic<long long> value{0};
+};
+
+struct SeparatedCounters {
+    AlignedCounter countA;
+    AlignedCounter countB;
+};
+```
+
+C++17 이상에서는 `std::hardware_destructive_interference_size`를 활용할 수도 있고, 언어와 무관하게 가장 확실한 방법은 각 스레드가 **지역 변수(Thread-local)에 먼저 누적한 뒤 작업이 끝날 때 한 번만 공유 합계에 더하는 것**입니다.
+
+## 한눈에 보는 멀티스레드 병목 점검표
+
+| 병목 원인 | 대표 증상 | 우선 점검할 개선책 |
+| --- | --- | --- |
+| Context Switching | CPU 사용률 대비 처리량 정체 | 스레드 풀 크기를 코어 수에 맞춤 |
+| Mutex Contention | 코어가 많아도 CPU 1개만큼만 동작 | 임계 구역 최소화, 단순 연산은 `Atomic` 전환 |
+| False Sharing | 독립 변수를 쓰는데 캐시 미스 급증 | `alignas(64)` 패딩 또는 스레드 로컬 합산 |
+
+멀티스레드는 개수를 늘린다고 빨라지지 않습니다. 코어 수에 맞춘 풀 크기, 최소화된 락 범위, 캐시 라인 분리까지 함께 맞출 때 비로소 코어 수에 비례하는 속도가 나옵니다.
