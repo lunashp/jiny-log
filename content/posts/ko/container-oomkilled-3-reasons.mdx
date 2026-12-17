@@ -1,0 +1,77 @@
+---
+title: "컨테이너 메모리가 남는데 OOMKilled가 나는 3가지 이유: 힙 상한·오프힙·순간 피크"
+description: "호스트나 컨테이너 메모리에 여유가 보이는데도 OOMKilled(Exit Code 137)가 발생하는 3가지 원인과 Node.js·JVM·Docker 실전 대응 설정을 정리합니다."
+date: "2026-12-17"
+category: "dev-tip"
+tags: ["docker", "kubernetes", "devops", "oomkilled", "nodejs", "jvm", "troubleshooting"]
+draft: false
+---
+
+모니터링 대시보드에서 컨테이너 메모리 사용률이 60%대인데도 갑자기 파드가 `OOMKilled`(Exit Code 137)로 재시작되는 경우가 있습니다. 평균 사용량만 보면 여유가 있어 보이지만, 커널의 cgroup OOM Killer가 동작하는 기준은 평균치가 아니라 **순간 메모리 합계가 cgroup 상한을 넘는 시점**입니다.
+
+실무에서 컨테이너 메모리가 남는 것처럼 보이는데도 `OOMKilled`가 발생하는 대표적인 3가지 원인과 해결 방법을 정리했습니다.
+
+---
+
+## 1. 런타임이 컨테이너 cgroup 제한을 모를 때
+
+컨테이너에 `limits.memory: 1Gi`를 걸어 두더라도, 내부 프로세스가 호스트의 전체 메모리를 기준으로 힙(Heap)을 키우려 하면 바로 제한에 걸립니다.
+
+- **Node.js**: 구버전이나 기본 설정에서는 컨테이너 제한과 별개로 힙 상한을 넉넉히 잡거나, 대용량 JSON 파싱 시 v8 힙이 급증합니다.
+- **JVM**: `-Xmx`를 명시하지 않으면 호스트 물리 메모리 비율로 힙을 잡아 컨테이너 `limits`를 넘기기 쉽습니다.
+
+```dockerfile
+# Node.js: 컨테이너 1GiB 기준 힙 상한을 약 70~75%로 제한
+ENV NODE_OPTIONS="--max-old-space-size=768"
+
+# JVM: 컨테이너 cgroup 인식 및 비율 기반 힙 상한 지정
+ENTRYPOINT ["java", "-XX:+UseContainerSupport", "-XX:MaxRAMPercentage=75.0", "-jar", "app.jar"]
+```
+
+핵심은 힙 상한을 컨테이너 메모리 `limit`의 **70~75% 수준**으로 두어, 나머지 25~30%를 오프힙과 OS 버퍼 몫으로 남겨 두는 것입니다.
+
+---
+
+## 2. 힙 밖에서 쌓이는 오프힙·네이티브 메모리
+
+애플리케이션 APM에서 **Heap Used**만 보고 있으면 놓치기 쉬운 영역입니다. cgroup은 프로세스가 점유한 RSS와 페이지 캐시 등 **전체 메모리 합계**를 계산합니다.
+
+| 메모리 영역 | 포함 항목 | 확인 방법 |
+| :--- | :--- | :--- |
+| Heap | JS 객체, Java 인스턴스 | 런타임 힙 프로파일러 |
+| Off-Heap / Native | Node.js `Buffer`, C++ 애드온, 스레드 스택, Metaspace | `process.memoryUsage().rss`, `pmap` |
+| 컨테이너 페이지 캐시 | 로그 파일 쓰기, 임시 파일 I/O, 이미지·PDF 변환 | `memory.current` (cgroup v2) |
+
+특히 파일 업로드나 PDF·이미지 처리를 컨테이너 로컬 `/tmp`에 쓰고 지우지 않거나, `Buffer` 풀을 과도하게 유지하면 힙 사용량이 멀쩡해도 `rss`가 `limit`을 뚫고 `OOMKilled`가 발생합니다.
+
+```ts
+// 나쁜 예: 파일 전체를 메모리에 적재
+const data = await fs.promises.readFile(largeFilePath);
+await uploadToStorage(data);
+
+// 권장: 스트림으로 청크 단위 처리해 RSS 급증 방지
+const stream = fs.createReadStream(largeFilePath, { highWaterMark: 64 * 1024 });
+await uploadStreamToStorage(stream);
+```
+
+---
+
+## 3. 대시보드 평균에 가려지는 순간 피크
+
+프로메테우스(Prometheus)나 클라우드 모니터링의 기본 수집 주기는 보통 **15초~60초**입니다. 배치 작업, 대량 요청 직렬화, 또는 GC가 돌기 직전 1~2초 사이에 메모리가 `limit`을 넘고 커널이 프로세스를 종료하면, 모니터링 그래프에는 직전 평균치(예: 65%)만 남고 급등 구간은 찍히지 않습니다.
+
+- **동시성 제한**: 대량 데이터를 한 번에 `Promise.all`로 처리하지 않고 배치 크기(예: 10~20건)로 쪼개서 처리합니다.
+- **요청/응답 크기 제한**: API 바디 파싱 제한(`limit: '2mb'`)과 스트리밍 처리를 기본값으로 둡니다.
+- **cgroup 이벤트 확인**: 파드가 죽은 뒤에는 `kubectl describe pod`의 `Last State: Terminated (Reason: OOMKilled)`와 노드의 `dmesg -T | grep -i oom` 로그로 실제 종료 순간의 `anon-rss`와 `file-rss`를 확인하는 것이 정확합니다.
+
+---
+
+## 정리
+
+| 원인 | 증상 | 우선 적용할 조치 |
+| :--- | :--- | :--- |
+| 힙 상한 미지정 | 부하 시 힙이 컨테이너 limit 돌파 | `--max-old-space-size` 또는 `-XX:MaxRAMPercentage=75.0` |
+| 오프힙·캐시 누적 | 힙은 안정적인데 RSS가 계속 상승 | 스트림 처리 전환, `/tmp` 임시 파일 정리 |
+| 순간 피크 미분산 | 대시보드는 60%대인데 갑자기 재시작 | `Promise.all` 동시성 제한, `dmesg`로 실제 RSS 확인 |
+
+컨테이너 `OOMKilled`를 잡을 때는 힙 사용량 그래프만 보지 말고, 힙 상한을 전체 한도의 75% 이하로 묶어 둔 뒤 스트림 처리와 동시성 제어로 순간 피크를 낮추는 순서로 점검하면 원인을 빠르게 좁힐 수 있습니다.
