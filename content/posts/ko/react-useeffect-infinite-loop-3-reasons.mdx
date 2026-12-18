@@ -1,0 +1,120 @@
+---
+title: "React useEffect 무한 루프 터지는 3가지 이유: 객체 참조·상태 의존성·인라인 함수"
+description: "React useEffect가 무한 루프에 빠지는 대표 원인 3가지(객체·배열 참조 변경, 이펙트 내부 setState와 의존성 순환, 인라인 함수 전달)와 실무에서 바로 쓰는 해결 패턴을 정리합니다."
+date: "2026-12-18"
+category: "dev-tip"
+tags: ["react", "useeffect", "frontend", "typescript", "debugging", "performance", "dev-tip"]
+draft: false
+---
+
+개발 환경에서 API 호출이 끝없이 찍히거나, 브라우저 탭이 갑자기 멈추면서 `Maximum update depth exceeded` 경고가 뜰 때가 있습니다. 대부분 `useEffect` 의존성 배열에 들어간 값이 매 렌더링마다 새 값으로 판정되면서 이펙트가 다시 실행되고, 그 안의 상태 변경이 또 렌더링을 부르는 순환 때문입니다.
+
+React는 의존성 배열의 각 항목을 `Object.is`로 비교합니다. 숫자나 문자열 같은 원시값은 값이 같으면 통과하지만, 객체·배열·함수는 내용이 똑같아도 새로 만들어지면 참조가 달라져 매번 변경된 것으로 봅니다. 실무에서 가장 자주 마주치는 3가지 패턴과 해결 방법을 정리합니다.
+
+## 1. 렌더링마다 새로 만든 객체·배열을 의존성에 넣을 때
+
+컴포넌트 본문에서 필터 옵션 객체나 ID 배열을 바로 선언하고 `useEffect` 의존성 배열에 넣으면, 컴포넌트가 리렌더링될 때마다 새 참조가 생성됩니다. 이펙트 안에서 상태를 한 번만 바꿔도 다시 렌더링되고, 다시 새 객체가 만들어져 루프가 멈추지 않습니다.
+
+```tsx
+// 매 렌더링마다 opts의 참조가 달라져 무한 루프 발생
+function OrderList({ page, size }: { page: number; size: number }) {
+  const [items, setItems] = useState([]);
+  const opts = { page, size };
+
+  useEffect(() => {
+    fetchOrders(opts).then(setItems);
+  }, [opts]);
+
+  return <List items={items} />;
+}
+```
+
+해결 방법은 두 가지입니다.
+
+- **원시값으로 풀어서 넣기**: 실제로 바뀌는 값이 `page`, `size`뿐이라면 객체 자체를 의존성에 두지 않고 `[page, size]`만 넣습니다. 가장 단순하고 실수가 적습니다.
+- **`useMemo`로 참조 고정하기**: 옵션 객체를 여러 곳에서 넘겨야 한다면 `useMemo(() => ({ page, size }), [page, size])`로 감싸 의존성이 바뀔 때만 새 객체를 만듭니다.
+
+```tsx
+// 원시값 의존성으로 해결
+useEffect(() => {
+  const opts = { page, size };
+  fetchOrders(opts).then(setItems);
+}, [page, size]);
+```
+
+## 2. `useEffect` 안에서 `setState`를 부르고 그 상태를 의존성에 둘 때
+
+이펙트 내부에서 현재 상태 값을 읽어 `setState`를 호출하면서, 정작 그 상태를 의존성 배열에 함께 넣어 두는 경우입니다. ESLint의 `react-hooks/exhaustive-deps` 경고를 그대로 따라 추가했다가 루프에 빠지는 일이 흔합니다.
+
+```tsx
+// count 변경 -> effect 실행 -> setCount -> count 변경 순환
+function PollCounter() {
+  const [count, setCount] = useState(0);
+
+  useEffect(() => {
+    setCount(count + 1);
+  }, [count]);
+
+  return <span>{count}</span>;
+}
+```
+
+해결 방향은 상황에 따라 나뉩니다.
+
+- **함수형 업데이트(`prev => ...`) 사용**: 이전 상태 값만 필요하면 `setCount((prev) => prev + 1)`로 바꿉니다. 이렇게 하면 `count`를 직접 읽지 않으므로 의존성 배열에서 `count`를 뺄 수 있습니다.
+- **파생 상태는 `useEffect` 없이 계산**: 다른 상태나 props로부터 바로 계산할 수 있는 값이라면 별도 `useState` + `useEffect`로 동기화하지 말고 렌더링 중 변수로 바로 계산합니다. 불필요한 추가 렌더링 자체를 없앨 수 있습니다.
+
+## 3. 인라인 함수를 자식 `useEffect` 의존성에 전달할 때
+
+부모 컴포넌트가 자식에게 콜백 함수를 인라인으로 넘기고, 자식이 그 콜백을 `useEffect` 의존성 배열에 넣는 패턴입니다. 부모가 다른 이유로 리렌더링될 때마다 새 함수가 생성되고, 자식은 props 함수가 바뀌었다고 판단해 이펙트를 다시 돌립니다. 그 콜백이 부모 상태를 바꾸면 부모와 자식이 함께 무한 루프에 빠집니다.
+
+```tsx
+// 부모 리렌더링마다 onLoaded가 새 함수가 되어 자식의 effect가 재실행됨
+function Parent() {
+  const [total, setTotal] = useState(0);
+
+  return (
+    <Child
+      onLoaded={(len) => setTotal(len)}
+    />
+  );
+}
+
+function Child({ onLoaded }: { onLoaded: (len: number) => void }) {
+  const [rows, setRows] = useState<string[]>([]);
+
+  useEffect(() => {
+    fetchRows().then((data) => {
+      setRows(data);
+      onLoaded(data.length);
+    });
+  }, [onLoaded]);
+
+  return <div>{rows.length}</div>;
+}
+```
+
+부모에서 넘기는 함수를 `useCallback`으로 감싸는 것이 기본 해결책입니다. 다만 부모가 외부 라이브러리나 여러 곳에서 호출되어 함수 참조 고정이 어렵다면, 자식 쪽에서 최신 콜백을 `useRef`에 담아두고 `useEffect`에서는 `ref.current(...)`만 호출해 의존성에서 분리할 수도 있습니다.
+
+```tsx
+// 부모에서 useCallback으로 함수 참조 고정
+function Parent() {
+  const [total, setTotal] = useState(0);
+
+  const handleLoaded = useCallback((len: number) => {
+    setTotal(len);
+  }, []);
+
+  return <Child onLoaded={handleLoaded} />;
+}
+```
+
+## 한눈에 보는 원인별 정리
+
+| 원인 | 반복이 멈추지 않는 이유 | 실무 해결 패턴 |
+| --- | --- | --- |
+| 객체·배열 리터럴 의존성 | 렌더마다 `Object.is`가 `false` 판정 | 원시값 분해(`[page, size]`) 또는 `useMemo` |
+| 이펙트 내부 `setState` + 상태 의존 | 상태 변경과 이펙트 재실행이 순환 | 함수형 업데이트(`prev => ...`) 또는 파생 값 직접 계산 |
+| 인라인 콜백 props 의존 | 부모 렌더마다 새 함수 참조 전달 | 부모 `useCallback` 고정 또는 `useRef`로 최신 콜백 분리 |
+
+`useEffect` 루프가 의심되면 의존성 배열에 있는 값 중 객체·배열·함수가 매 렌더마다 새로 만들어지고 있는지부터 확인하는 편이 가장 빠릅니다.
