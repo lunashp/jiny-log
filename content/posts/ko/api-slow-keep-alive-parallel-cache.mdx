@@ -1,0 +1,143 @@
+---
+title: "DB는 멀쩡한데 API가 10초씩 걸리는 3가지 이유: Keep-Alive·병렬 처리·캐시"
+description: "쿼리 실행 계획이 정상인데도 API 응답이 느리다면 연결 재사용(Keep-Alive·커넥션 풀), 직렬 await 병렬화(Promise.all), Cache-Control과 요청 중복 제거 세 가지를 먼저 점검해야 한다."
+date: "2026-12-20"
+category: "dev-tip"
+tags: ["api", "performance", "keep-alive", "promise", "cache-control", "cdn", "backend", "nodejs"]
+draft: false
+---
+
+API 응답이 느릴 때 가장 먼저 확인하는 곳은 보통 DB 슬로우 쿼리다. 그런데 쿼리는 수십 밀리초 안에 끝나는데도 전체 API 응답은 몇 초씩 걸리는 경우가 적지 않다. 이런 상황은 쿼리 바깥에서 시간이 새고 있을 가능성이 높다.
+
+실무에서 가장 자주 나오는 원인은 세 가지다. 매 요청마다 연결을 새로 맺는 비용, 서로 독립적인 호출을 직렬로 기다리는 구조, 그리고 캐시 헤더와 중복 요청 제어의 부재다.
+
+## 1. Keep-Alive와 커넥션 풀로 연결 재사용하기
+
+요청이 들어올 때마다 HTTP 클라이언트나 DB 커넥션을 새로 만들면, 실제 데이터를 주고받기 전에 매번 핸드셰이크 비용이 붙는다.
+
+- TCP 3-way 핸드셰이크: 매 요청 1 RTT
+- TLS 핸드셰이크: TLS 1.3은 1 RTT, TLS 1.2는 2 RTT
+- DB 새 연결: TCP/TLS에 인증 비용까지 추가
+
+Node.js 구버전(`v18` 이전)의 `http.Agent`·`https.Agent`는 기본값이 `keepAlive: false`였다. 최근 Node.js(`v19+`)는 기본값이 바뀌었지만, `new https.Agent()`를 명시적으로 생성해 넘기거나 `keepAlive: false`로 덮어쓴 코드에서는 여전히 매 요청마다 새 소켓을 연다. DB 역시 요청 핸들러 안에서 `new Client()` 후 `connect()`를 호출하면 연결 풀링이 전혀 동작하지 않는다.
+
+```ts
+// 피해야 할 패턴: 요청마다 새 연결 생성
+app.get('/orders/:id', async (req, res) => {
+  const client = new Client({ connectionString: process.env.DB_URL });
+  await client.connect();
+  const result = await client.query('SELECT id, status FROM orders WHERE id = $1', [req.params.id]);
+  await client.end();
+  res.json(result.rows[0]);
+});
+```
+
+HTTP 에이전트와 DB 커넥션 풀은 앱 프로세스 단위로 하나만 생성해 재사용해야 한다.
+
+```ts
+import https from 'node:https';
+import axios from 'axios';
+import { Pool } from 'pg';
+
+export const httpClient = axios.create({
+  httpsAgent: new https.Agent({
+    keepAlive: true,
+    maxSockets: 50,
+  }),
+  timeout: 5000,
+});
+
+export const pool = new Pool({
+  connectionString: process.env.DB_URL,
+  max: 10,
+});
+```
+
+풀 크기를 정할 때는 앱 인스턴스 수까지 곱한 총합이 DB의 `max_connections`를 넘지 않게 계산해야 한다. 예를 들어 `max_connections`가 100이고 API 서버가 5대라면, 서버당 `max`를 10~15 수준으로 잡고 모니터링용·마이그레이션용 여유 연결을 남겨 두는 편이 안전하다.
+
+## 2. 서로 독립적인 호출은 Promise.all()로 묶기
+
+다음으로 흔한 원인은 직렬 `await` 폭포수(Waterfall)다. 앞 호출의 결과가 뒤 호출의 인자로 쓰이지 않는데도 습관적으로 한 줄씩 `await`를 걸면 전체 지연 시간은 각 호출 시간의 합이 된다.
+
+```ts
+// 직렬 실행: 예시 기준 3초 + 4초 + 3초 = 10초
+const user = await getUser(id);
+const coupon = await pool.query('SELECT * FROM coupons WHERE user_id = $1', [id]);
+const shipping = await getShipping(id);
+```
+
+세 호출이 서로 의존하지 않는다면 `Promise.all()`로 동시에 보내야 한다. 이 경우 전체 대기 시간은 합(10초)이 아니라 가장 느린 호출 하나(4초)로 줄어든다.
+
+```ts
+// 병렬 실행: 가장 느린 호출 시간(4초)만 대기
+const [user, coupon, shipping] = await Promise.all([
+  getUser(id),
+  pool.query('SELECT * FROM coupons WHERE user_id = $1', [id]),
+  getShipping(id),
+]);
+```
+
+주의할 점도 있다. `Promise.all()`은 입력 중 하나라도 `reject`되면 전체가 즉시 실패한다. 부가 정보(예: 배송 조회나 추천 배너)가 실패해도 나머지 응답을 내려줘야 한다면 `Promise.allSettled()`로 각 결과를 분리해서 처리하는 편이 낫다.
+
+```ts
+const [userRes, couponRes, shippingRes] = await Promise.allSettled([
+  getUser(id),
+  pool.query('SELECT * FROM coupons WHERE user_id = $1', [id]),
+  getShipping(id),
+]);
+
+if (userRes.status === 'rejected') {
+  throw userRes.reason;
+}
+
+const shipping = shippingRes.status === 'fulfilled' ? shippingRes.value : null;
+```
+
+## 3. Cache-Control과 요청 중복 제거로 오리진 호출 줄이기
+
+자주 바뀌지 않는 공통 데이터나 공개 조회 API에 `Cache-Control` 헤더가 빠져 있으면 브라우저도 CDN도 응답을 저장하지 못한다. 결과적으로 트래픽이 그대로 오리진 서버까지 도달한다.
+
+```http
+Cache-Control: public, max-age=60, s-maxage=300, stale-while-revalidate=300
+```
+
+각 지시어의 역할은 다음과 같다.
+
+- `public`: 브라우저뿐 아니라 CDN 같은 공유 캐시에도 저장할 수 있음을 명시한다.
+- `max-age=60`: 브라우저가 60초 동안 캐시된 응답을 그대로 사용한다.
+- `s-maxage=300`: CDN 같은 공유 캐시에서는 `max-age`보다 우선해 300초 동안 유지한다.
+- `stale-while-revalidate=300`: 캐시가 만료된 뒤에도 300초 안에는 기존 응답을 먼저 돌려주고, 뒤에서 비동기로 갱신한다. (RFC 5861)
+
+사용자별 개인 정보나 인증 토큰에 따라 달라지는 응답에는 `public`을 절대 쓰면 안 된다. 다른 사용자에게 데이터가 노출될 수 있으므로 `private`이나 `no-store`를 명시해야 한다.
+
+또한 캐시가 비어 있는 순간이나 클라이언트 컴포넌트 여러 곳이 동시에 같은 API를 호출할 때는 in-flight 요청 중복 제거(deduplication)가 도움이 된다. 진행 중인 프로미스를 `Map`에 담아 두고, 같은 키의 요청이 들어오면 새 네트워크 호출 대신 기존 프로미스를 공유한 뒤 `finally`에서 정리한다.
+
+```ts
+const pending = new Map<string, Promise<unknown>>();
+
+export function fetchOnce<T>(key: string, fetcher: () => Promise<T>): Promise<T> {
+  const existing = pending.get(key);
+  if (existing) {
+    return existing as Promise<T>;
+  }
+
+  const request = fetcher().finally(() => {
+    pending.delete(key);
+  });
+
+  pending.set(key, request);
+  return request;
+}
+```
+
+이 패턴은 같은 프로세스 안에서 짧은 시간에 몰리는 중복 호출을 하나로 줄여 준다. `finally`에서 `pending.delete(key)`를 빼먹으면 실패한 프로미스나 오래된 결과가 메모리에 계속 남으므로 반드시 정리 코드를 함께 넣어야 한다.
+
+## 점검 순서 요약
+
+| 증상 | 먼저 확인할 것 | 적용 방법 |
+| --- | --- | --- |
+| 쿼리는 빠른데 외부·DB 호출이 들쭉날쭉 느림 | 연결을 요청마다 새로 여는지 | `https.Agent({ keepAlive: true })`, 단일 `Pool` 인스턴스 |
+| 개별 호출 시간의 합이 전체 응답 시간과 거의 같음 | 독립 호출이 직렬 `await`인지 | `Promise.all()` 또는 `Promise.allSettled()` |
+| 같은 조회 요청이 오리진 로그에 반복적으로 찍힘 | `Cache-Control` 누락·동시 중복 호출 | `s-maxage`·`stale-while-revalidate` + `pending` `Map` |
+
+DB 쿼리 튜닝은 여전히 중요하지만, 응답 시간이 초 단위로 늘어나 있을 때는 쿼리보다 연결·병렬화·캐시 세 군데를 먼저 확인하는 편이 원인을 훨씬 빨리 찾을 수 있다.
