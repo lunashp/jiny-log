@@ -1,0 +1,139 @@
+---
+title: "O(1)이라 믿었던 HashMap, 갑자기 느려지는 이유 3가지: 충돌·리해싱·가변 키"
+description: "평균 O(1) 조회·삽입을 기대하고 쓴 HashMap이 실무에서 갑자기 느려지거나 값을 못 찾는 원인을 해시 충돌(트리화), load factor 0.75 리해싱 스파이크, 가변 키와 hashCode/equals 계약 세 가지로 정리했습니다."
+date: "2026-12-21"
+category: "dev-tip"
+tags: ["hashmap", "data-structures", "algorithms", "java", "hash-collision", "rehashing", "cs", "performance"]
+draft: false
+---
+
+`HashMap`은 보통 평균 `O(1)`이라고 배우고 씁니다. 그런데 데이터가 늘거나 커스텀 객체를 키로 쓰다 보면 조회가 갑자기 느려지거나, 분명히 넣은 키가 `get()`에서 `null`로 돌아오는 일이 생깁니다.
+
+원인은 크게 세 가지입니다. Java `HashMap` 기준으로 각 동작과 실무에서 바로 쓰는 예방 방법을 정리했습니다.
+
+## 1. 해시 충돌: 같은 버킷에 키가 몰리면 최악 O(n)
+
+`HashMap`은 키의 해시값으로 버킷 인덱스를 계산합니다. 서로 다른 키라도 같은 버킷에 떨어지면 충돌이 발생하고, 버킷 안의 연결 리스트를 순서대로 따라가며 `equals()`로 비교합니다. 충돌이 쌓일수록 탐색 시간은 `O(n)`에 가까워집니다.
+
+대표적인 예가 Java `String`의 `"Aa"`와 `"BB"`입니다. `65 * 31 + 97`과 `66 * 31 + 66`은 둘 다 `2112`이므로 `hashCode()`가 같습니다.
+
+```java
+System.out.println("Aa".hashCode()); // 2112
+System.out.println("BB".hashCode()); // 2112
+
+Map<String, Integer> map = new HashMap<>();
+map.put("Aa", 1); // 같은 버킷
+map.put("BB", 2); // 같은 버킷에서 충돌
+```
+
+Java 8 이상에서는 한 버킷에 엔트리가 `TREEIFY_THRESHOLD`(8개) 이상 쌓이고, 전체 테이블 길이가 `MIN_TREEIFY_CAPACITY`(64) 이상이면 해당 버킷을 레드-블랙 트리로 전환합니다. 덕분에 최악 `O(n)` 대신 `O(log n)`으로 방어하지만, 여전히 `O(1)`은 아닙니다.
+
+해결의 기본은 키의 `hashCode()`가 고르게 분산되도록 구현하는 것입니다.
+
+```java
+@Override
+public int hashCode() {
+  return Objects.hash(name, id);
+}
+
+@Override
+public boolean equals(Object o) {
+  if (this == o) return true;
+  if (!(o instanceof Key other)) return false;
+  return id == other.id && Objects.equals(name, other.name);
+}
+```
+
+## 2. 리해싱 스파이크: load factor 0.75를 넘는 순간
+
+Java `HashMap`의 기본 초기 용량은 `16`, 기본 `load factor`는 `0.75f`입니다. 임계치는 `16 * 0.75 = 12`이므로 13번째 엔트리를 넣는 순간 `resize()`가 실행됩니다.
+
+이때 버킷 배열을 2배(32)로 새로 할당하고 기존 엔트리를 전부 다시 배치합니다. 전체 삽입 평균(amortized)은 `O(1)`이지만, 리해싱이 일어나는 그 한 번의 `put()`은 `O(n)` 비용이 들어 지연 스파이크가 생길 수 있습니다.
+
+넣을 엔트리 개수를 대략 알고 있다면 초기 용량을 계산해 두면 불필요한 리해싱을 줄일 수 있습니다.
+
+```java
+int expectedSize = 1000;
+int initialCapacity = (int) (expectedSize / 0.75f) + 1; // 1334
+
+// 내부 tableSizeFor()가 2의 제곱으로 올림해 버킷 2048(임계치 1536) 할당
+Map<String, User> users = new HashMap<>(initialCapacity);
+```
+
+반대로 예상보다 용량을 과하게 잡으면 빈 버킷만큼 메모리가 낭비되고, 전체 순회(`keySet()`, `entrySet()`) 비용도 커지니 데이터 규모에 맞춰 잡아야 합니다.
+
+## 3. 가변 키와 잘못된 hashCode()·equals() 계약
+
+`HashMap`에 넣은 키 객체의 필드를 나중에 바꾸면 `hashCode()` 결과가 달라집니다. `get(key)`는 새 해시로 다른 버킷을 찾기 때문에 실제로 들어 있는 값도 찾지 못해 `null`을 반환합니다.
+
+```java
+class MutableKey {
+  String name;
+  int id;
+
+  MutableKey(String name, int id) {
+    this.name = name;
+    this.id = id;
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(name, id);
+  }
+
+  @Override
+  public boolean equals(Object o) {
+    if (this == o) return true;
+    if (!(o instanceof MutableKey other)) return false;
+    return id == other.id && Objects.equals(name, other.name);
+  }
+}
+
+Map<MutableKey, String> map = new HashMap<>();
+MutableKey key = new MutableKey("user", 1);
+map.put(key, "value");
+
+key.name = "other";          // 해시값이 바뀜
+System.out.println(map.get(key)); // null
+```
+
+`hashCode()`를 상수(`return 1;`)처럼 편향되게 구현해도 문제가 됩니다. 모든 키가 한 버킷에 몰려 `HashMap`을 쓰는 의미가 사라집니다.
+
+`Map`의 키는 불변 객체로 설계하고, 두 계약을 함께 지키는 것이 안전합니다.
+
+1. `equals()`가 `true`인 두 객체는 반드시 같은 `hashCode()`를 반환해야 합니다.
+2. `equals()`와 `hashCode()` 계산에는 `final`로 고정된 같은 필드를 사용합니다.
+
+```java
+final class Key {
+  private final String name;
+  private final int id;
+
+  Key(String name, int id) {
+    this.name = name;
+    this.id = id;
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(name, id);
+  }
+
+  @Override
+  public boolean equals(Object o) {
+    if (this == o) return true;
+    if (!(o instanceof Key other)) return false;
+    return id == other.id && Objects.equals(name, other.name);
+  }
+}
+```
+
+## 점검 순서 요약
+
+| 증상 | 주요 원인 | 확인·해결 방법 |
+| --- | --- | --- |
+| 데이터가 늘수록 조회가 급격히 느려짐 | 해시 충돌 누적 (`O(n)` / 트리화 후 `O(log n)`) | `hashCode()` 분산도 확인, 상수·편향 해시 제거 |
+| 특정 `put()`에서만 간헐적 지연 발생 | `load factor` 0.75 초과 리해싱 스파이크 | 예상 엔트리 수 기준으로 초기 `capacity` 지정 |
+| 분명 넣은 키가 `get()`에서 `null` 반환 | 가변 키 필드 변경 또는 `hashCode()`/`equals()` 불일치 | 키 필드를 `final` 불변으로 고정, 두 메서드 동일 필드 사용 |
+
+`HashMap`이 느려지거나 오동작할 때는 `O(1)` 가정을 의심하기 전에 `hashCode()` 구현, 초기 용량, 키의 불변성 세 가지를 먼저 점검하면 대부분 원인이 바로 보입니다.
