@@ -1,0 +1,155 @@
+---
+title: "@Transactional 붙였는데 롤백이 안 되는 3가지 이유: 내부 호출·예외 삼키기·Checked Exception"
+description: "Spring에서 @Transactional을 붙였는데도 DB 변경이 롤백되지 않고 커밋되는 대표적인 원인 3가지를 Self-Invocation(AOP 프록시 우회), try-catch 예외 삼키기, Checked Exception 기본 미롤백 규칙과 해결 코드로 정리했습니다."
+date: "2026-12-22"
+category: "dev-tip"
+tags: ["spring", "spring-boot", "transactional", "java", "aop", "rollback", "backend", "jpa"]
+draft: false
+---
+
+Spring에서 메서드에 `@Transactional`을 붙여 두면 예외가 날 때 자동으로 롤백될 거라 기대합니다. 그런데 운영이나 테스트에서 예외가 분명히 터졌는데도 DB에 데이터가 그대로 커밋되는 일이 종종 생깁니다.
+
+대부분은 Spring 트랜잭션의 동작 원리를 놓쳐서 생기는 문제입니다. 실무에서 가장 자주 만나는 원인 3가지와 해결 방법을 정리했습니다.
+
+## 1. Self-Invocation: 같은 클래스 내부 호출
+
+Spring의 `@Transactional`은 기본적으로 AOP 프록시로 동작합니다. 외부 빈이 `OrderService`를 호출하면 실제 객체가 아니라 프록시 객체를 거치면서 트랜잭션이 시작되고 커밋·롤백됩니다.
+
+문제는 같은 클래스 안에서 `this.saveLog()`처럼 내부 메서드를 직접 호출할 때입니다. 이때는 프록시를 거치지 않고 실제 객체의 메서드로 바로 들어가므로 `saveLog()`에 `@Transactional`이 붙어 있어도 무시됩니다.
+
+```java
+@Service
+public class OrderService {
+
+  private final OrderRepository orderRepository;
+
+  public OrderService(OrderRepository orderRepository) {
+    this.orderRepository = orderRepository;
+  }
+
+  public void order(Order order) {
+    orderRepository.save(order);
+    this.saveLog(order); // 프록시를 거치지 않는 내부 호출
+  }
+
+  @Transactional
+  public void saveLog(Order order) {
+    // 트랜잭션이 적용되지 않음
+  }
+}
+```
+
+해결은 호출 대상 메서드를 별도 빈으로 분리해 외부에서 프록시를 거쳐 호출하도록 구조를 바꾸는 것입니다.
+
+```java
+@Service
+public class LogService {
+
+  @Transactional
+  public void saveLog(Order order) {
+    // 외부 빈 호출이므로 프록시를 거쳐 트랜잭션이 적용됨
+  }
+}
+
+@Service
+public class OrderService {
+
+  private final OrderRepository orderRepository;
+  private final LogService logService;
+
+  public OrderService(OrderRepository orderRepository, LogService logService) {
+    this.orderRepository = orderRepository;
+    this.logService = logService;
+  }
+
+  public void order(Order order) {
+    orderRepository.save(order);
+    logService.saveLog(order); // 프록시 경유
+  }
+}
+```
+
+참고로 프록시 모드에서는 `public` 메서드에 `@Transactional`을 두는 것이 기본 원칙입니다. `private`이나 같은 클래스 내부 호출에 붙은 어노테이션은 Spring AOP 프록시가 가로채지 못합니다.
+
+## 2. try-catch로 예외를 삼킨 경우
+
+Spring의 `TransactionInterceptor`는 예외가 메서드 밖으로 전파되어야 롤백 여부를 판단합니다. `try-catch`로 예외를 잡고 로그만 남긴 뒤 정상 리턴하면, Spring 입장에서는 예외 없이 메서드가 성공적으로 끝난 것처럼 보여 그대로 커밋합니다.
+
+```java
+@Transactional
+public void save(Order order) {
+  try {
+    orderRepository.save(order);
+    externalClient.notify(order); // 여기서 예외 발생
+  } catch (RuntimeException e) {
+    log.error("주문 알림 실패", e);
+    // 예외를 다시 던지지 않고 정상 리턴 -> 그대로 커밋됨
+  }
+}
+```
+
+해결 방법은 두 가지입니다. 첫째는 로그만 남긴 뒤 예외를 다시 던져 Spring이 롤백하게 만드는 것입니다.
+
+```java
+@Transactional
+public void save(Order order) {
+  try {
+    orderRepository.save(order);
+    externalClient.notify(order);
+  } catch (RuntimeException e) {
+    log.error("주문 알림 실패", e);
+    throw e; // 예외를 밖으로 전파해 롤백 유도
+  }
+}
+```
+
+둘째는 API 응답 형식 등의 이유로 예외를 밖으로 던질 수 없을 때, 현재 트랜잭션 상태에 직접 롤백 전용 표시를 남기는 것입니다.
+
+```java
+@Transactional
+public void save(Order order) {
+  try {
+    orderRepository.save(order);
+    externalClient.notify(order);
+  } catch (RuntimeException e) {
+    log.error("주문 알림 실패", e);
+    TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+  }
+}
+```
+
+단, `setRollbackOnly()`는 현재 트랜잭션이 활성화된 상태에서만 호출할 수 있고, 이미 상위 트랜잭션이 있다면 상위 트랜잭션까지 롤백 전용으로 표시됩니다. 호출부가 별도로 정상 응답을 주더라도 최종 커밋 시점에 롤백되므로 의도한 동작인지 확인하고 써야 합니다.
+
+## 3. Checked Exception 기본 미롤백
+
+Spring의 기본 롤백 정책은 `RuntimeException`과 `Error`(언체크드 예외)만 롤백하는 것입니다. `IOException`이나 `SQLException` 같은 Checked Exception은 `try-catch` 없이 메서드 밖으로 그대로 던져도 기본값에서는 롤백되지 않고 커밋됩니다.
+
+```java
+@Transactional
+public void saveWithFile(Order order, Path path, String data) throws IOException {
+  orderRepository.save(order);
+  Files.writeString(path, data); // IOException 발생 -> 기본 설정에서는 커밋됨
+}
+```
+
+Checked Exception에서도 롤백이 필요하다면 `rollbackFor` 속성을 명시해야 합니다.
+
+```java
+@Transactional(rollbackFor = Exception.class)
+public void saveWithFile(Order order, Path path, String data) throws IOException {
+  orderRepository.save(order);
+  Files.writeString(path, data); // IOException 발생 시에도 롤백
+}
+```
+
+반대로 특정 예외가 터져도 커밋을 유지해야 하는 경우가 있다면 `noRollbackFor` 속성으로 제외할 수 있습니다. 프로젝트 전역에서 Checked Exception을 전부 롤백하기보다, 롤백이 필요한 예외와 그렇지 않은 예외를 메서드 단위로 명확히 구분해 두는 편이 의도를 읽기 쉽습니다.
+
+## 롤백이 안 될 때 점검 순서
+
+| 증상 / 패턴 | 원인 | 확인·해결 방법 |
+| --- | --- | --- |
+| 같은 클래스 내 `this.method()` 호출 | AOP 프록시 우회 (Self-Invocation) | 별도 빈으로 분리해 외부에서 호출 |
+| `try-catch`에서 로그만 찍고 리턴 | 예외 미전파로 정상 종료 판단 | `throw e` 또는 `setRollbackOnly()` |
+| `IOException` 등 Checked Exception 발생 | 기본 롤백 대상이 `RuntimeException`·`Error` | `rollbackFor = Exception.class` 명시 |
+
+`@Transactional`이 동작하지 않을 때는 비즈니스 로직을 먼저 뒤지기보다 프록시를 거치는지, 예외가 밖으로 나가는지, 그 예외가 롤백 대상에 포함되는지 이 세 가지부터 확인해 보시면 대부분 바로 원인이 보입니다.
