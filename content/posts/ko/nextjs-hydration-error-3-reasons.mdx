@@ -1,0 +1,136 @@
+---
+title: "Next.js Hydration 에러 나는 3가지 이유: 렌더 시점값·window 분기·잘못된 HTML 중첩"
+description: "Next.js에서 서버가 그린 HTML과 브라우저의 첫 렌더 결과가 어긋나면 Hydration 에러가 발생합니다. Date·Math.random() 호출, typeof window 분기, 잘못된 HTML 중첩 세 가지 원인과 실무 해결 패턴을 정리했습니다."
+date: "2026-12-25"
+category: "dev-tip"
+tags:
+  - nextjs
+  - react
+  - hydration
+  - ssr
+  - useeffect
+  - frontend
+draft: false
+---
+
+Next.js에서는 페이지가 서버에서 먼저 HTML로 그려진 뒤, 브라우저에서 React가 내려받은 HTML에 이벤트와 상태를 연결합니다. 이 과정이 Hydration입니다.
+
+서버가 만든 HTML 구조·텍스트와 브라우저의 첫 렌더 결과가 다르면 React가 Hydration 에러를 던집니다. 원인은 대부분 아래 세 가지 중 하나입니다.
+
+## 1. 렌더 중 `Date` · `Math.random()` 호출
+
+렌더 본문에서 `new Date()`나 `Math.random()`을 바로 호출하면 서버가 렌더링한 시각·난수와 브라우저가 실행한 값이 달라집니다.
+
+```tsx
+'use client';
+
+// 피해야 할 코드: 서버와 브라우저의 결과가 매번 다름
+export function CurrentTime() {
+  return <span>{new Date().toLocaleTimeString()}</span>;
+}
+```
+
+### 해결 방법
+
+첫 렌더는 서버와 동일하게 빈 값으로 맞추고, `useEffect` 안에서 마운트 이후에 값을 세팅합니다. 고정된 시점의 데이터가 필요하다면 서버 컴포넌트에서 계산해 props로 넘기는 편이 낫습니다.
+
+```tsx
+'use client';
+
+import { useEffect, useState } from 'react';
+
+export function CurrentTime() {
+  const [time, setTime] = useState('');
+
+  useEffect(() => {
+    setTime(new Date().toLocaleTimeString());
+  }, []);
+
+  return <span>{time}</span>;
+}
+```
+
+참고로 `suppressHydrationWarning`은 해당 엘리먼트 한 단계의 텍스트 불일치 경고만 숨길 뿐입니다. 꼭 필요한 타임스탬프 같은 제한된 곳에만 쓰는 것이 안전합니다.
+
+## 2. `typeof window !== 'undefined'` 분기
+
+JSX를 그릴 때 `typeof window !== 'undefined'` 조건으로 화면을 가르면, 서버에서는 `false`로 그리고 브라우저에서는 `true`로 그려 첫 렌더 트리가 어긋납니다. `localStorage`나 `navigator` 값을 렌더 본문에서 바로 읽는 경우도 같습니다.
+
+```tsx
+'use client';
+
+// 피해야 할 코드: 서버는 'light', 브라우저는 'dark'로 분기 가능
+export function ThemeBadge() {
+  const theme =
+    typeof window !== 'undefined'
+      ? localStorage.getItem('theme') ?? 'light'
+      : 'light';
+
+  return <span>{theme}</span>;
+}
+```
+
+### 해결 방법
+
+`mounted` 상태를 두고 `useEffect`에서 `true`로 바꾼 뒤 클라이언트 전용 값을 그립니다.
+
+```tsx
+'use client';
+
+import { useEffect, useState } from 'react';
+
+export function ThemeBadge() {
+  const [mounted, setMounted] = useState(false);
+  const [theme, setTheme] = useState('light');
+
+  useEffect(() => {
+    setMounted(true);
+    setTheme(localStorage.getItem('theme') ?? 'light');
+  }, []);
+
+  if (!mounted) return null;
+  return <span>{theme}</span>;
+}
+```
+
+해당 컴포넌트 자체를 서버에서 그릴 필요가 없다면 `next/dynamic`의 `ssr: false` 옵션으로 클라이언트에서만 로드할 수도 있습니다.
+
+## 3. 잘못된 HTML 중첩
+
+`<p>` 안에 `<div>`를 넣거나 `<a>` 안에 `<a>`를 중첩하는 것처럼 HTML 명세가 허용하지 않는 구조는 브라우저 파서가 DOM을 임의로 고쳐 씁니다. 그 결과 실제 DOM과 React의 가상 DOM 트리가 달라져 Hydration 에러가 납니다.
+
+대표적인 케이스는 다음과 같습니다.
+
+- `<p>` 안에 `<div>`, `<section>`, `<ul>` 같은 블록 요소 중첩
+- `<a>` 안에 `<Link>` 또는 또 다른 `<a>` 중첩
+- `<table>` 바로 아래에 `<tbody>` 없이 `<tr>` 배치
+
+```tsx
+// 피해야 할 코드
+<p>
+  <div>카드 본문</div>
+</p>
+
+// 수정 후
+<div>
+  <div>카드 본문</div>
+</div>
+```
+
+링크가 겹치는 경우에는 안쪽 링크를 형제 요소로 분리하면 DOM이 어긋나지 않습니다.
+
+## 한눈에 정리
+
+| 원인 | 어긋나는 이유 | 권장 해결 |
+| --- | --- | --- |
+| `Date` · `Math.random()` | 서버와 브라우저 계산값 차이 | `useEffect`에서 세팅 또는 서버 컴포넌트에서 props 전달 |
+| `typeof window` 분기 | 서버는 `false`, 브라우저는 `true` | `mounted` 상태 활용 또는 `next/dynamic` `ssr: false` |
+| 잘못된 HTML 중첩 | 브라우저 파서가 DOM을 임의 수정 | `<p>`→`<div>` 교체, `<a>` 중첩 제거, `<tbody>` 명시 |
+
+Hydration 에러가 뜨면 콘솔의 diff에서 어떤 노드나 텍스트가 달라졌는지 확인하고, 위 세 가지를 순서대로 점검하면 대부분 바로 원인이 좁혀집니다.
+
+## 참고 문서
+
+- [Next.js — Text content does not match server-rendered HTML](https://nextjs.org/docs/messages/react-hydration-error)
+- [React — hydrateRoot](https://react.dev/reference/react-dom/client/hydrateRoot)
+- [Next.js — Preventing flash before hydration](https://nextjs.org/docs/app/guides/preventing-flash-before-hydration)
