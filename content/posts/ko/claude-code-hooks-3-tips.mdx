@@ -1,0 +1,176 @@
+---
+title: "Claude Code Hooks로 실수 자동으로 막는 3가지: PreToolUse·PostToolUse·Stop"
+description: "Claude Code의 PreToolUse, PostToolUse, Stop 훅을 settings.json에 등록해 위험 명령 차단, 파일 수정 직후 자동 포맷·타입체크, 종료 전 테스트 검증을 강제하는 실전 설정을 정리한다."
+date: "2026-12-26"
+category: "dev-tip"
+draft: false
+tags:
+  - claude-code
+  - hooks
+  - ai-coding
+  - automation
+  - developer-workflow
+  - dx
+---
+
+`CLAUDE.md`에 "`.env` 파일 건드리지 마", "수정하면 `tsc --noEmit` 돌려", "끝내기 전에 `npm test` 확인해"라고 적어 둬도, 대화가 길어지거나 작업이 복잡해지면 한두 번씩 빠뜨릴 때가 있다. 프롬프트 지시는 어디까지나 권장 사항이기 때문이다.
+
+Claude Code의 **Hooks**는 이 규칙을 에이전트의 기억력 대신 **실행 이벤트**에 걸어 둔다. `.claude/settings.json`에 한 번 등록해 두면 도구 호출 전·후나 응답 종료 시점에 셸 명령이 자동으로 실행된다. 실무에서 가장 체감이 큰 세 가지 이벤트(`PreToolUse`, `PostToolUse`, `Stop`)를 정리한다.
+
+| 이벤트 | 실행 시점 | 매처 지원 | 대표 용도 |
+| --- | --- | --- | --- |
+| `PreToolUse` | 도구 호출 실행 직전 | 지원 (`Bash`, `Edit`, `Write` 등) | 위험 명령·`.env` 수정 사전 차단 |
+| `PostToolUse` | 도구 호출 성공 직후 | 지원 (`Edit`, `Write` 등) | 자동 포맷·린트·타입체크 |
+| `Stop` | Claude 응답 종료 시점 | 미지원 (항상 실행) | 작업 완료 전 테스트 통과 확인 |
+
+## 1. PreToolUse: 위험 명령과 `.env` 수정 사전 차단
+
+`PreToolUse`는 Claude가 도구를 실제로 실행하기 직전에 호출된다. 훅 스크립트의 표준 입력(`stdin`)으로 도구 이름(`tool_name`)과 인자(`tool_input`)가 JSON으로 들어온다. 스크립트가 `stderr`에 이유를 출력하고 `exit 2`로 종료하면 해당 도구 호출이 차단되고, 차단 사유가 그대로 Claude에게 전달된다.
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/guard.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+`.claude/hooks/guard.sh`에서는 `jq`로 `tool_input.command`와 `tool_input.file_path`를 꺼내 검사한다.
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+INPUT=$(cat)
+TOOL=$(echo "$INPUT" | jq -r '.tool_name // empty')
+
+if [ "$TOOL" = "Bash" ]; then
+  CMD=$(echo "$INPUT" | jq -r '.tool_input.command // empty')
+  if echo "$CMD" | grep -qE 'rm[[:space:]]+-rf([[:space:]]|$)'; then
+    echo "위험한 삭제 명령(rm -rf)은 차단되었습니다. 대상 경로를 먼저 확인하세요." >&2
+    exit 2
+  fi
+fi
+
+if [ "$TOOL" = "Edit" ] || [ "$TOOL" = "Write" ]; then
+  FILE=$(echo "$INPUT" | jq -r '.tool_input.file_path // empty')
+  case "$FILE" in
+    *.env|*.env.*)
+      echo ".env 파일($FILE) 수정은 차단되었습니다. 예시가 필요하면 .env.example을 수정하세요." >&2
+      exit 2
+      ;;
+  esac
+fi
+
+exit 0
+```
+
+스크립트에 실행 권한(`chmod +x .claude/hooks/guard.sh`)을 주는 것을 잊지 말아야 한다. 종료 코드 `0`은 통과, `2`는 차단이며, 그 외 종료 코드는 기본적으로 도구 실행을 막지 않는 비차단 오류로 처리된다.
+
+## 2. PostToolUse: 파일 수정 직후 자동 포맷·타입체크
+
+`PostToolUse`는 도구가 성공적으로 끝난 직후에 실행된다. 매처를 `Edit|Write`로 두면 파일을 고칠 때마다 `prettier --write`로 포맷을 맞추고 `tsc --noEmit`으로 타입 오류를 바로 잡을 수 있다.
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/check.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+FILE=$(jq -r '.tool_input.file_path // empty')
+[ -z "$FILE" ] && exit 0
+
+case "$FILE" in
+  *.ts|*.tsx|*.js|*.jsx)
+    npx prettier --write "$FILE" >/dev/null 2>&1 || true
+    if ! npx tsc --noEmit >&2; then
+      echo "타입 오류가 남아 있습니다. 위 오류를 수정한 뒤 계속하세요." >&2
+      exit 2
+    fi
+    ;;
+esac
+
+exit 0
+```
+
+주의할 점은 `Edit|Write` 매처가 `Bash` 명령으로 수정된 파일(예: `sed`, `node -e`)은 잡지 못한다는 것이다. 파일 수정 도구만 대상으로 삼기 때문에, 코드 생성 스크립트를 자주 돌리는 프로젝트라면 `Stop` 훅에서 전체 검사를 한 번 더 받는 구성이 안정적이다.
+
+## 3. Stop: 응답 종료 전 테스트 통과 확인
+
+`Stop`은 Claude가 한 턴의 작업을 마치고 멈추려 할 때마다 실행된다. 매처 없이 동작하며, `npm test`가 실패하면 JSON으로 `decision: "block"`과 `reason`을 stdout에 출력해 Claude가 오류를 고친 뒤 다시 종료하도록 만든다.
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/test-on-stop.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+INPUT=$(cat)
+
+# 이미 Stop 훅이 한 번 막아서 재작업 중이라면 무한 루프를 피한다.
+if [ "$(echo "$INPUT" | jq -r '.stop_hook_active // false')" = "true" ]; then
+  exit 0
+fi
+
+if ! OUTPUT=$(npm test --silent 2>&1); then
+  REASON=$(echo "$OUTPUT" | tail -n 20)
+  jq -n --arg reason "테스트가 실패했습니다. 아래 출력을 확인하고 수정하세요.\n$REASON" \
+    '{decision: "block", reason: $reason}'
+  exit 0
+fi
+
+exit 0
+```
+
+`stop_hook_active` 체크는 필수다. 이 값이 `true`일 때도 계속 `block`을 반환하면 테스트가 깨진 상태에서 끝없이 재시도하는 루프에 빠진다.
+
+## 정리
+
+`CLAUDE.md`는 컨벤션과 맥락을 설명하는 데 쓰고, 절대 어기면 안 되는 가드레일은 Hooks로 옮기면 역할 분리가 깔끔해진다.
+
+- `PreToolUse`는 `exit 2` + `stderr`로 위험 명령과 `.env` 수정을 실행 전에 막는다.
+- `PostToolUse`는 `Edit|Write` 직후 포맷팅과 `tsc --noEmit`을 자동으로 돌린다.
+- `Stop`은 `decision: "block"`과 `stop_hook_active` 체크로 종료 전 테스트 검증과 무한 루프 방지를 동시에 챙긴다.
+
+프로젝트 전체가 같이 지켜야 하는 규칙은 `.claude/settings.json`에 커밋하고, 개인 취향에 가까운 알림이나 린트 훅은 `.claude/settings.local.json`에 두면 팀 협업에도 부담이 없다.
