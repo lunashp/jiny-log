@@ -1,0 +1,105 @@
+---
+title: "같은 O(n)인데 배열이 훨씬 빠른 3가지 이유: 공간 지역성·Prefetcher·데이터 중심 선택"
+description: "시간복잡도가 같은 O(n)인데도 배열 순회가 연결 리스트보다 훨씬 빠른 이유를 64바이트 캐시 라인, 하드웨어 Prefetcher, JavaScript Float32Array 등 연속 버퍼 선택 기준으로 정리합니다."
+date: "2026-12-28"
+category: "dev-tip"
+tags:
+  - "cs"
+  - "data-structure"
+  - "cpu-cache"
+  - "performance"
+  - "array"
+  - "javascript"
+draft: false
+---
+
+배열과 연결 리스트의 순회는 둘 다 시간복잡도가 `O(n)`이다. 그런데 실제 코드에서 수십만 개 원소를 합산해 보면 배열이 몇 배에서 수십 배까지 빠르게 끝나는 경우가 흔하다. 원인은 연산 횟수가 아니라 CPU가 메모리를 읽어 오는 방식에 있다.
+
+| 구분 | 배열(연속 메모리) | 연결 리스트(분산 노드) |
+| --- | --- | --- |
+| 메모리 배치 | 원소가 연속 주소에 인접 배치 | 노드가 힙 곳곳에 흩어져 배치 |
+| 캐시 라인 활용 | `64B` 1회 적재 시 인접 원소 함께 적재 | 노드마다 다른 주소 → 캐시 미스 빈발 |
+| Prefetcher | 일정 스트라이드 패턴으로 미리 적재 | `next`를 읽기 전엔 다음 주소 예측 불가 |
+| 실무 기본 선택 | 순회·집계 중심 워크로드 우선 | 앞/중간 삽입·삭제 비중이 클 때만 벤치마크 후 선택 |
+
+## 1. 공간 지역성(Spatial Locality)과 64바이트 캐시 라인
+
+CPU는 RAM에서 정수 4바이트 하나만 필요해도 4바이트만 가져오지 않는다. 보통 64바이트 단위의 캐시 라인(Cache Line) 한 줄을 통째로 L1/L2 캐시에 올린다.
+
+배열은 원소가 메모리에 나란히 붙어 있기 때문에, 첫 번째 원소를 읽는 순간 같은 캐시 라인에 있는 4바이트 정수 16개가 한꺼번에 캐시로 올라온다. 이후 15번의 루프는 느린 RAM에 갈 필요 없이 캐시 히트(Cache Hit)로 끝난다.
+
+반면 연결 리스트는 노드마다 동적 할당 위치가 달라 힙 곳곳에 흩어진다. `node.next` 포인터를 따라갈 때마다 전혀 다른 메모리 주소로 점프하는 포인터 체이싱(Pointer Chasing)이 발생하고, 캐시 라인의 나머지 공간은 버려진 채 매번 캐시 미스 비용을 치르게 된다.
+
+```ts
+// 연속 배치: 0x1000에서 64B를 읽으면 인접 원소가 함께 캐시에 적재된다.
+const arr = new Int32Array(100_000);
+let sum = 0;
+for (let i = 0; i < arr.length; i++) {
+  sum += arr[i];
+}
+
+// 분산 노드: node.next를 따라갈 때마다 새 주소로 점프한다.
+interface Node {
+  val: number;
+  next: Node | null;
+}
+
+function sumList(head: Node | null): number {
+  let total = 0;
+  let node = head;
+  while (node !== null) {
+    total += node.val;
+    node = node.next;
+  }
+  return total;
+}
+```
+
+## 2. 하드웨어 Prefetcher와 메모리 병렬성
+
+현대 CPU에는 메모리 접근 패턴을 감지하는 하드웨어 Prefetcher가 들어 있다. 프로그램이 `0x1000 → 0x1040 → 0x1080`처럼 순차적이거나 일정한 간격(stride)으로 주소를 읽고 있으면, CPU는 다음 캐시 라인을 루프가 실제로 요청하기 전에 미리 L1/L2 캐시로 끌어온다.
+
+연결 리스트는 여기서 구조적인 한계가 있다. 다음 노드의 주소를 알려면 현재 노드의 `next` 필드가 캐시에 도착해야만 한다. 다음 주소를 미리 계산할 수 없으니 Prefetcher가 개입하기 어렵고, 여러 메모리 요청을 겹쳐 보내는 메모리 수준 병렬성(MLP)도 떨어지게 된다.
+
+```cpp
+// 연속 메모리는 일정 stride 접근이라 다음 캐시 라인을 미리 적재할 수 있다.
+#include <cstdint>
+#include <vector>
+
+int64_t sum_vector(const std::vector<int32_t>& xs) {
+  int64_t total = 0;
+  for (int32_t x : xs) {
+    total += x;
+  }
+  return total;
+}
+```
+
+## 3. 실무에서의 데이터 중심 선택(Data-Oriented)
+
+빅오 표기법(`O(n)`)은 입력이 커질 때의 증가 추세만 보여 주고, 캐시 미스 같은 상수 인자(constant factor)는 숨긴다. 실무에서는 다음 기준으로 자료구조를 고르는 편이 안전하다.
+
+- 순회·필터·집계가 대부분이라면 언어의 기본 연속 버퍼(`Array`, `Vec`, `std::vector`)를 먼저 쓴다.
+- JavaScript/TypeScript에서 대량 숫자 데이터를 다룬다면 박싱과 힙 분산이 없는 TypedArray(`Int32Array`, `Float32Array`, `Float64Array`)가 유리하다.
+- 중간 삽입·삭제가 잦다는 이유만으로 곧바로 연결 리스트를 고르기보다, 실제 데이터 크기와 접근 패턴으로 벤치마크해 본다. 포인터 오버헤드(64비트 환경에서 노드당 최소 8바이트)와 캐시 미스 비용을 합치면, 의외로 연속 배열을 이동시키는 편이 더 빠른 구간이 꽤 넓다.
+
+```ts
+// 숫자 집계가 잦은 경우 Float32Array 같은 연속 버퍼를 사용한다.
+const samples = new Float32Array(1_000_000);
+for (let i = 0; i < samples.length; i++) {
+  samples[i] = i * 0.5;
+}
+
+let acc = 0;
+for (let i = 0; i < samples.length; i++) {
+  acc += samples[i];
+}
+```
+
+## 참고 문서
+
+- [Wikipedia — Locality of reference](https://en.wikipedia.org/wiki/Locality_of_reference)
+- [Wikipedia — Cache prefetching](https://en.wikipedia.org/wiki/Cache_prefetching)
+- [Intel 64 and IA-32 Architectures Optimization Reference Manual](https://www.intel.com/content/dam/doc/manual/64-ia-32-architectures-optimization-manual.pdf)
+- [MDN — Float32Array](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Float32Array)
+- [Johnny's Software Lab — The quest for the fastest linked list](https://johnnysswlab.com/the-quest-for-the-fastest-linked-list/)
