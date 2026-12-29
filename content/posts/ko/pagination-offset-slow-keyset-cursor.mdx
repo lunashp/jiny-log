@@ -1,0 +1,110 @@
+---
+title: "페이지네이션, OFFSET 썼다가 느려지는 3가지 이유: 폐기 비용·행 밀림·Keyset 커서"
+description: "데이터가 늘수록 OFFSET 기반 페이지네이션이 급격히 느려지는 이유를 PostgreSQL 실행 계획 기준으로 짚고, INSERT 중 중복·누락 버그와 B-Tree 인덱스를 바로 타는 Keyset(Cursor) 전환 패턴을 정리합니다."
+date: "2026-12-29"
+category: "dev-tip"
+tags:
+  - "backend"
+  - "database"
+  - "postgresql"
+  - "sql"
+  - "pagination"
+  - "performance"
+draft: false
+---
+
+처음에는 20개씩 잘 가져오던 목록 API가 데이터가 수십만 건 쌓이면서 뒷페이지로 갈수록 급격히 느려지는 경우가 많다. 대부분 `LIMIT 20 OFFSET 100000` 같은 오프셋 페이지네이션이 원인이다. OFFSET은 단순히 성능만 떨어뜨리는 게 아니라, 실시간으로 데이터가 추가되는 환경에서 중복·누락 버그까지 만든다.
+
+| 구분 | OFFSET 페이지네이션 | Keyset(Cursor) 페이지네이션 |
+| --- | --- | --- |
+| 앞선 행 처리 | `OFFSET + LIMIT`만큼 읽은 뒤 앞부분 폐기 | 인덱스 조건으로 마지막 기준점 바로 뒤로 점프 |
+| 페이지 이동 비용 | 뒷페이지로 갈수록 `O(offset + limit)` 선형 증가 | 페이지 깊이와 무관하게 일정(`O(log N + limit)`) |
+| 동시 `INSERT` 정합성 | 행이 밀리며 다음 페이지에 중복·누락 발생 | 마지막 `(created_at, id)` 기준이라 밀림 없음 |
+| 임의 페이지 점프 | `53페이지` 직접 이동 가능 | 이전·다음 연속 탐색에 적합 |
+
+## 1. DB는 OFFSET 100,000을 건너뛰지 않고 읽고 버린다
+
+`OFFSET 100000 LIMIT 20`이라고 써도 PostgreSQL 같은 RDBMS는 100,001번째 행으로 바로 점프하지 못한다. 정렬된 결과에서 **앞의 100,020행을 실제로 스캔하고 정렬한 뒤, 앞 100,000행을 버리고** 마지막 20행만 응답으로 돌려준다.
+
+```sql
+-- 뒤로 갈수록 읽고 버리는 행이 선형으로 늘어난다
+SELECT id, title, created_at
+FROM posts
+ORDER BY created_at DESC, id DESC
+LIMIT 20 OFFSET 100000;
+```
+
+인덱스가 있어도 이 문제는 사라지지 않는다. `EXPLAIN ANALYZE`로 확인해 보면 앞선 100,000건을 인덱스나 힙에서 읽어 내려간 뒤에야 20건을 추려내는 비용이 고스란히 실행 시간에 잡힌다.
+
+## 2. 실시간 INSERT가 끼면 같은 글이 두 번 보이거나 빠진다
+
+사용자가 1페이지(`0..19`)를 보고 있는 사이에 새 글 2건이 추가됐다고 가정해 보자. 사용자가 2페이지(`OFFSET 20 LIMIT 20`)를 요청하는 순간, 전체 목록이 2칸씩 뒤로 밀려 1페이지 맨 아래에 있던 글 2건이 2페이지 맨 위에 다시 나타난다.
+
+반대로 1페이지에 있던 글이 삭제되면, 2페이지로 넘어가면서 원래 21·22번째였던 글이 19·20번째로 당겨져 사용자가 영영 보지 못하게 된다. 무한 스크롤이나 관리자 피드처럼 변경이 잦은 목록에서 OFFSET을 쓰면 재현하기 까다로운 중복·누락 문의가 반복된다.
+
+## 3. 복합 인덱스와 Keyset(Cursor) 조건으로 바로 점프한다
+
+무한 스크롤이나 "더 보기" 버튼처럼 이전·다음 이동이 중심인 목록이라면, 마지막으로 본 행의 고유 기준값을 `WHERE` 절로 넘기는 Keyset(Cursor) 페이지네이션으로 바꾸면 두 문제가 동시에 해결된다.
+
+먼저 정렬 순서와 동일한 복합 인덱스를 만든다. `created_at`이 같은 행이 여럿 있을 수 있으므로, 유일 키(`id`)를 tie-breaker로 함께 묶어야 누락이 없다.
+
+```sql
+CREATE INDEX idx_posts_created_id
+ON posts (created_at DESC, id DESC);
+```
+
+다음 페이지를 조회할 때는 PostgreSQL의 행 값 비교(row value comparison) 문법을 쓰면 깔끔하게 복합 인덱스를 탄다.
+
+```sql
+-- 직전 응답의 마지막 행 (cursor_created_at, cursor_id) 기준 다음 20건
+SELECT id, title, created_at
+FROM posts
+WHERE (created_at, id) < ($1, $2)
+ORDER BY created_at DESC, id DESC
+LIMIT 20;
+```
+
+애플리케이션에서는 `limit + 1`건을 조회해 다음 페이지 존재 여부(`hasNext`)를 판단하고, 마지막 항목의 `(created_at, id)`를 base64url 등으로 인코딩해 `nextCursor`로 내려주는 패턴이 흔하다.
+
+```ts
+export async function listPosts(cursor?: { createdAt: string; id: number }, limit = 20) {
+  const rows = cursor
+    ? await db.query(
+        `SELECT id, title, created_at
+         FROM posts
+         WHERE (created_at, id) < ($1, $2)
+         ORDER BY created_at DESC, id DESC
+         LIMIT $3`,
+        [cursor.createdAt, cursor.id, limit + 1]
+      )
+    : await db.query(
+        `SELECT id, title, created_at
+         FROM posts
+         ORDER BY created_at DESC, id DESC
+         LIMIT $1`,
+        [limit + 1]
+      );
+
+  const hasNext = rows.length > limit;
+  const items = hasNext ? rows.slice(0, limit) : rows;
+  const last = items[items.length - 1];
+
+  return {
+    items,
+    hasNext,
+    nextCursor: hasNext && last ? { createdAt: last.created_at, id: last.id } : null,
+  };
+}
+```
+
+## 정리: 언제 OFFSET을 남겨도 될까
+
+모든 화면에서 OFFSET을 없앨 필요는 없다. 관리자 페이지처럼 `1 / 2 / 3 ... 10` 번호 이동이 꼭 필요하고 전체 건수가 수천 건 수준인 목록이라면 OFFSET이 구현도 단순하고 충분히 빠르다.
+
+반대로 데이터가 계속 늘어나거나, 사용자가 깊게 내려가는 무한 스크롤·피드·로그 목록이라면 처음부터 `created_at DESC, id DESC` 복합 인덱스와 Keyset 커서를 기본값으로 잡는 편이 안전하다.
+
+## 참고 문서
+
+- PostgreSQL Documentation — LIMIT and OFFSET: `https://www.postgresql.org/docs/current/queries-limit.html`
+- PostgreSQL Documentation — Row-wise Comparison: `https://www.postgresql.org/docs/current/functions-comparisons.html#ROW-WISE-COMPARISON`
+- Use The Index, Luke — We need tool support for keyset pagination: `https://use-the-index-luke.com/no-offset`
