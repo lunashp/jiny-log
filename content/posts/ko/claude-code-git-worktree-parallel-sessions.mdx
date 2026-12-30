@@ -1,0 +1,107 @@
+---
+title: "Claude Code, git worktree로 작업 3개 동시에 돌리는 법: 폴더·세션 분리와 정리"
+description: "기능 개발과 버그 수정, 코드 리뷰를 Claude Code 한 세션에서 번갈아 처리하다 보면 git stash와 문맥이 뒤섞인다. git worktree로 폴더·브랜치·세션을 분리하고 merge 뒤 list·remove·prune으로 정리하는 실전 워크플로와 주의점을 정리한다."
+date: "2026-12-30"
+category: "dev-tip"
+tags:
+  - claude-code
+  - git
+  - git-worktree
+  - ai-coding
+  - workflow
+  - productivity
+draft: false
+---
+
+기능을 구현하는 도중에 급한 버그 수정 요청이 들어오면 보통 `git stash`로 작업을 치우고 브랜치를 옮긴다. Claude Code를 쓰는 환경에서는 여기에 한 가지 문제가 더 생긴다. 같은 폴더에서 브랜치만 바꾸면 앞선 대화 문맥과 수정 중인 파일 상태가 뒤섞여, AI가 방금 전 기능 작업의 가정을 버그 수정에 끌어다 쓰는 일이 잦다.
+
+해결 방법은 단순하다. `git worktree`로 브랜치마다 별도 작업 폴더를 옆에 만들고, 폴더마다 Claude Code 세션을 따로 띄우면 된다. 오늘 오전 `매일개발` 쇼츠 37편에서 다룬 3단계를 실무에서 부딪히는 주의점까지 포함해 정리했다.
+
+| 구분 | 단일 폴더 + `git stash` | `git worktree` 병렬 세션 |
+| --- | --- | --- |
+| 작업 파일 | 한 폴더를 브랜치마다 덮어씀 | 브랜치별 독립 디렉터리 |
+| `.git` 이력 | 단일 `.git` 사용 | 같은 `.git` 저장소 공유 |
+| Claude Code 문맥 | 한 세션에 서로 다른 작업 혼재 | 폴더(터미널)별 독립 세션 |
+| 개발 서버·테스트 | 동시 실행 불가 (파일 충돌) | 포트만 분리하면 동시 실행 가능 |
+
+## 1. `git worktree add`로 폴더와 브랜치를 함께 분리한다
+
+`git worktree add`는 현재 저장소와 `.git` 이력 및 원격 설정을 공유하면서, 별도의 작업 디렉터리와 브랜치를 한 번에 생성한다. 메인 폴더를 건드리지 않고 형제 디렉터리에 작업 공간을 추가하는 것이 일반적이다.
+
+```bash
+# 현재 저장소(main)는 그대로 두고 작업 폴더 2개를 옆에 생성
+git worktree add ../feat-auth -b feat/auth
+git worktree add ../fix-bug -b fix/login
+```
+
+명령이 끝나면 `../feat-auth`에는 `feat/auth` 브랜치가, `../fix-bug`에는 `fix/login` 브랜치가 각각 체크아웃된다. 커밋 히스토리와 리모트는 공유되지만 워킹 트리는 완전히 분리돼 있어서, 한쪽에서 파일을 대량으로 수정해도 다른 쪽은 영향을 받지 않는다.
+
+참고로 이미 존재하는 브랜치를 체크아웃할 때는 `-b`를 빼고 `git worktree add ../review main`처럼 브랜치 이름만 넘기면 된다. 단, Git은 같은 브랜치를 두 개의 워크트리에서 동시에 체크아웃하는 것을 기본적으로 막는다.
+
+## 2. 폴더마다 `claude` 세션을 따로 띄운다
+
+디렉터리를 나눴다면 터미널을 3개 열어 각 폴더 안에서 Claude Code를 실행한다.
+
+```bash
+# 터미널 1: 인증 기능 개발
+cd ../feat-auth && claude
+
+# 터미널 2: 로그인 버그 수정
+cd ../fix-bug && claude
+
+# 터미널 3: 메인 폴더에서 코드 리뷰 또는 리팩터링
+claude
+```
+
+각 세션은 자기가 시작된 디렉터리를 작업 공간으로 삼는다. 대화 문맥, 권한 승인 흐름, 테스트 실행 결과, 파일 편집이 세션별로 격리되므로 한 세션이 긴 리팩터링 테스트를 돌리는 동안 다른 세션에서 버그 수정을 끝내고 커밋할 수 있다.
+
+참고로 Claude Code CLI 자체에도 `claude --worktree` (`-w`) 옵션이 내장돼 있다. 기본 제공 기능으로 빠르게 워크트리를 생성·전환하고 싶다면 이 플래그를 쓰고, 폴더 경로와 브랜치 이름 규칙을 팀 컨벤션대로 직접 제어하고 싶다면 위의 `git worktree add` 방식을 쓰면 된다.
+
+## 3. 실무에서 먼저 부딪히는 3가지 주의점
+
+워크트리는 `.git`만 공유하고 추적되지 않는(untracked) 파일은 새로 복사하지 않는다. 처음 써 볼 때 막히는 지점은 대부분 아래 세 가지다.
+
+```bash
+# 1) .env 같은 로컬 설정 파일은 새 워크트리에 자동으로 생기지 않는다
+cp .env ../feat-auth/.env
+
+# 2) 의존성 설치가 필요하다 (패키지 매니저 캐시를 쓰면 빠르다)
+cd ../feat-auth && npm ci
+
+# 3) 개발 서버를 동시에 띄울 때는 포트를 나눈다
+PORT=3001 npm run dev
+```
+
+정리하면:
+
+- `.env`와 로컬 인증 키: `.gitignore` 대상 파일은 빈 상태로 시작하므로 필요한 파일만 복사하거나 심볼릭 링크로 연결한다.
+- `node_modules`와 빌드 캐시: 각 워크트리마다 별도 설치가 필요하다. 디스크 용량이 신경 쓰이면 하드링크 기반 스토어를 쓰는 `pnpm`이 유리하다.
+- 개발 서버 포트: 두 워크트리에서 동시에 `npm run dev`를 실행하면 기본 포트(`3000`)가 충돌하므로 환경 변수나 플래그로 포트를 구분한다.
+
+## 4. `list`, `remove`, `prune`으로 깔끔하게 정리한다
+
+작업이 끝나 `merge`까지 마쳤다면 워크트리를 남겨 두지 말고 바로 정리한다.
+
+```bash
+# 현재 활성화된 워크트리와 체크아웃 브랜치 확인
+git worktree list
+# /repo/app        35bc8e9 [main]
+# /repo/feat-auth  35bc8e9 [feat/auth]
+# /repo/fix-bug    35bc8e9 [fix/login]
+
+# merge가 끝난 워크트리 안전하게 삭제
+git worktree remove ../feat-auth
+
+# 디렉터리를 rm -rf 등으로 먼저 지웠다면 남은 메타데이터 정리
+git worktree prune
+```
+
+`git worktree remove`는 커밋되지 않은 변경 사항이 남아 있으면 삭제를 거부해 실수를 막아 준다. 폴더를 탐색기나 `rm -rf`로 먼저 지워 버렸다면 `git worktree list`에 오래된 항목이 남을 수 있는데, 이때 `git worktree prune`을 실행하면 `.git/worktrees/` 아래의 불필요한 참조가 정리된다.
+
+브랜치까지 함께 지우고 싶다면 마지막에 `git branch -d feat/auth`를 붙이면 된다.
+
+## 참고 문서
+
+- [Git 공식 문서: git-worktree](https://git-scm.com/docs/git-worktree)
+- [Claude Code 공식 문서: Run parallel sessions with worktrees](https://code.claude.com/docs/en/worktrees)
+- [Claude Code 공식 문서: CLI reference](https://code.claude.com/docs/en/cli-reference)
