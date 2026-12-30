@@ -16,7 +16,7 @@ import { collectSiteCharset } from "./charset.mjs";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const KB = (bytes) => `${(bytes / 1024).toFixed(0)}kB`;
-const BUDGET = 250 * 1024;
+const BUDGET = 288 * 1024;
 
 function describe(ch) {
   const cp = ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0");

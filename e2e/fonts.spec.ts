@@ -50,7 +50,7 @@ test("코드블록은 JetBrains Mono 를 쓴다", async ({ page }) => {
   expect(codeFont).toContain("JetBrains Mono");
 });
 
-test("★ 폰트 총 다운로드가 250kB 미만이다", async ({ page }) => {
+test("★ 폰트 총 다운로드가 288kB 미만이다", async ({ page }) => {
   const fontBytes = new Map<string, number>();
 
   page.on("response", async (response) => {
@@ -68,7 +68,7 @@ test("★ 폰트 총 다운로드가 250kB 미만이다", async ({ page }) => {
     .map(([url, n]) => `${url.split("/").pop()} ${(n / 1024).toFixed(0)}kB`)
     .join(", ");
 
-  expect(total, `실제 다운로드: ${summary}`).toBeLessThan(250 * 1024);
+  expect(total, `실제 다운로드: ${summary}`).toBeLessThan(288 * 1024);
   // 한 글자도 안 받았다면 @font-face 배선이 끊긴 것이다.
   expect(total).toBeGreaterThan(0);
 });

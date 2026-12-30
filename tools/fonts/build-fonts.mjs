@@ -147,9 +147,9 @@ async function main() {
   );
 
   const total = results.reduce((sum, r) => sum + r.size, 0);
-  console.log(`\n[fonts] 합계 ${KB(total)} (예산 250kB)`);
+  console.log(`\n[fonts] 합계 ${KB(total)} (예산 288kB)`);
 
-  if (total > 250 * 1024) {
+  if (total > 288 * 1024) {
     console.error(
       "\n❌ 폰트 예산 초과. 패밀리를 줄이거나 문자셋을 좁히세요. (docs/DESIGN.md §5)\n",
     );

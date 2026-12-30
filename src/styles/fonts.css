@@ -4,7 +4,7 @@
  * 전부 self-host 서브셋이다. `pnpm fonts:build` 가 생성하고
  * `pnpm fonts:check` 가 CI에서 커버리지·예산을 검사한다.
  *
- * 현재 합계 177kB (예산 250kB):
+ * 현재 합계 177kB (예산 288kB):
  *   Pretendard Variable  90kB  — 본문·UI·제목 전부 (preload)
  *   Gowun Batang         68kB  — Answer Block 전용
  *   JetBrains Mono       19kB  — 코드·메타 (라틴만, 한글은 Pretendard 폴백)
