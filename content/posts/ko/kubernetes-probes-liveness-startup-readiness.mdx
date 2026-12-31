@@ -1,0 +1,98 @@
+---
+title: "Kubernetes 프로브, 잘못 쓰면 다 죽는 3가지: liveness·startup·readiness 분리"
+description: "Kubernetes에서 livenessProbe, startupProbe, readinessProbe의 역할을 섞어 쓰면 정상 Pod까지 재시작되거나 준비 전 트래픽으로 5xx 에러가 납니다. 실무에서 자주 겪는 3가지 실수와 분리 설정 패턴을 정리합니다."
+date: "2026-12-31"
+category: "dev-tip"
+tags: ["kubernetes", "devops", "liveness-probe", "readiness-probe", "startup-probe", "infrastructure"]
+draft: false
+---
+
+Kubernetes에서 `livenessProbe`, `startupProbe`, `readinessProbe`는 모두 `kubelet`이 주기적으로 실행하는 헬스 체크지만, 실패했을 때 취하는 조치가 다릅니다. 역할을 섞어 쓰면 잠깐의 의존성 지연이 전체 Pod 재시작이나 `CrashLoopBackOff`로 번집니다.
+
+| 프로브 | 확인 대상 | 실패 시 동작 | 적합한 엔드포인트 |
+| --- | --- | --- | --- |
+| `livenessProbe` | 프로세스가 스스로 복구 불가능한 상태인지 | 컨테이너 재시작 | `/healthz` (DB 체크 제외) |
+| `startupProbe` | 느린 초기 기동이 끝났는지 | 성공 전까지 나머지 프로브 보류, 한도 초과 시 재시작 | `/healthz` (기동 여유 시간 부여) |
+| `readinessProbe` | 지금 요청을 받아도 되는지 | `Service` 엔드포인트에서 제거 | `/readyz` (DB·캐시 등 의존성 포함) |
+
+## 1. livenessProbe에 DB 체크를 넣지 않기
+
+`livenessProbe` 엔드포인트에 DB나 외부 API 연결 확인을 넣어 두면, 외부 의존성이 몇 초 느려졌을 때 멀쩡한 애플리케이션 Pod까지 전부 재시작됩니다. 재시작된 Pod들이 동시에 다시 DB에 붙으면서 부하가 더 커지고 복구 시간이 길어집니다.
+
+```yaml
+# 피해야 할 설정: /healthz 내부에서 DB 쿼리까지 수행하는 경우
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: 8080
+  periodSeconds: 5
+  failureThreshold: 3
+```
+
+`livenessProbe`는 프로세스 생존과 데드락처럼 재시작해야만 풀리는 상태만 확인합니다. DB·Redis·메시지 큐 같은 외부 의존성 상태는 `readinessProbe`로 분리해야, 의존성이 흔들릴 때 Pod를 죽이지 않고 트래픽만 잠시 빼둘 수 있습니다.
+
+```yaml
+# 권장 분리: 프로세스 생존(/healthz)과 트래픽 수신 가능(/readyz) 구분
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: 8080
+  periodSeconds: 10
+  failureThreshold: 3
+
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 8080
+  periodSeconds: 5
+  failureThreshold: 2
+```
+
+## 2. 느린 기동에 startupProbe를 빼지 않기
+
+JVM 기반 서버나 캐시 워밍업이 긴 컨테이너처럼 초기화가 오래 걸리는 워크로드에서 `startupProbe` 없이 `livenessProbe`만 두면, 앱이 뜨기도 전에 실패 횟수가 쌓여 강제 재시작됩니다. 예를 들어 `initialDelaySeconds: 10`, `periodSeconds: 5`, `failureThreshold: 3`이면 약 25초 안에 기동하지 못할 때마다 `CrashLoopBackOff`에 빠집니다.
+
+`initialDelaySeconds`를 무작정 크게 늘리면 기동이 빠른 환경에서도 장애 감지가 늦어집니다. 대신 `startupProbe`를 두면 기동이 끝나는 즉시 통과하고, 그전까지는 `livenessProbe`와 `readinessProbe` 실행을 보류합니다.
+
+```yaml
+startupProbe:
+  httpGet:
+    path: /healthz
+    port: 8080
+  periodSeconds: 10
+  failureThreshold: 30 # 최대 300초까지 기동 대기
+
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: 8080
+  periodSeconds: 10
+  failureThreshold: 3
+```
+
+기동이 15초 만에 끝나면 두 번째 체크에서 바로 통과하므로 불필요한 대기 시간이 줄고, 반대로 드물게 2분 이상 걸리는 콜드 스타트에서도 Pod가 죽지 않습니다.
+
+## 3. readinessProbe 없이 배포하지 않기
+
+`readinessProbe`를 생략하면 컨테이너가 `Running` 상태가 되는 순간 바로 `Service` 엔드포인트에 추가됩니다. 아직 커넥션 풀 초기화나 설정 로딩이 끝나지 않았는데 요청이 들어오면 배포 직후 5xx 에러가 잠깐 튀게 됩니다.
+
+`readinessProbe`가 통과해야 엔드포인트(EndpointSlice)에 포함되고, 실행 중 실패하면 컨테이너를 재시작하지 않은 채 트래픽만 차단합니다. 롤링 업데이트를 매끄럽게 돌리려면 `preStop` 훅이나 `terminationGracePeriodSeconds`와 함께 맞춰 두는 것이 안전합니다.
+
+```yaml
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 8080
+  periodSeconds: 5
+  timeoutSeconds: 2
+  successThreshold: 1
+  failureThreshold: 2
+```
+
+배포 직후 5xx가 보이거나 롤백이 잦다면 `kubectl describe pod <pod-name>`의 Events 항목에서 `Liveness probe failed`와 `Readiness probe failed`가 각각 언제 찍혔는지부터 확인해 보는 것이 빠릅니다.
+
+## 참고 문서
+
+- [Kubernetes Docs - Pod Probes](https://kubernetes.io/docs/concepts/workloads/pods/probes/)
+- [Kubernetes Docs - Configure Liveness, Readiness and Startup Probes](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/)
+- [Kubernetes Docs - EndpointSlices](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/)
