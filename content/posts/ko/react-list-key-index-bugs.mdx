@@ -1,0 +1,123 @@
+---
+title: "React 리스트, key에 index 쓰면 깨지는 3가지: 입력값 밀림·상태 꼬임·정렬 버그"
+description: "React 리스트 렌더링에서 key로 index를 쓰면 맨 앞 추가 시 입력값이 밀리고, 중간 삭제 시 체크·포커스가 꼬이며, 정렬·필터 시 상태와 애니메이션이 엉뚱한 항목에 붙습니다. 공식 문서 기준으로 원인과 key={item.id} 해결법을 코드와 표로 정리합니다."
+date: "2027-01-01"
+category: "dev-tip"
+tags:
+  - react
+  - key
+  - reconciliation
+  - usestate
+  - frontend
+  - rendering
+draft: false
+---
+
+`Array.prototype.map`으로 리스트를 그리다 보면 경고 메시지만 없애려고 `key={index}`를 붙이기 쉽습니다. 정적인 목록에서는 아무 문제가 없어 보이지만, 항목이 추가되거나 삭제되고 순서가 바뀌는 순간 미묘한 UI 버그가 생깁니다.
+
+React는 `key`를 기준으로 이전 렌더와 다음 렌더의 컴포넌트 인스턴스를 매칭합니다. `index`는 항목의 고유한 정체성이 아니라 배열 안의 위치만 가리키기 때문에, 배열 순서가 바뀌면 같은 `key`가 전혀 다른 항목을 가리키게 됩니다.
+
+| 상황 | `key={index}`에서 벌어지는 일 | `key={item.id}` 적용 결과 |
+| --- | --- | --- |
+| 맨 앞에 항목 추가 | `key=0` DOM이 재사용돼 기존 입력값이 1번 행에 남음 | 새 항목만 새로 마운트되고 기존 입력값이 제 항목을 따라감 |
+| 중간 항목 삭제 | 다음 행이 지운 행의 `key`를 물려받아 체크·포커스가 꼬임 | 지운 컴포넌트만 언마운트되고 나머지 상태가 유지됨 |
+| 정렬·필터 변경 | DOM과 `key`의 짝이 어긋나 트랜지션·임시 상태가 오작동함 | 순서와 무관하게 같은 항목이 같은 컴포넌트에 고정됨 |
+
+## 1. 맨 앞에 추가할 때 입력값이 밀리는 이유
+
+비제어 `<input>`에 `defaultValue`를 주고 `key={index}`로 리스트를 렌더링하면, 입력한 값은 React 상태가 아니라 실제 DOM 노드에 남습니다.
+
+```tsx
+// 문제가 생기는 코드: key에 배열 index 사용
+function TodoInputs({ items }: { items: { id: string; text: string }[] }) {
+  return (
+    <ul>
+      {items.map((item, index) => (
+        <li key={index}>
+          <input defaultValue={item.text} />
+        </li>
+      ))}
+    </ul>
+  );
+}
+```
+
+이 상태에서 사용자가 첫 번째 입력 칸에 `"A"`를 직접 적어 둔 뒤, 배열 맨 앞에 새 항목을 추가해 봅시다. React 입장에서 `key=0`은 여전히 존재하고, `key=1`도 여전히 존재하며, 맨 끝의 `key=2`만 새로 추가된 것처럼 보입니다.
+
+그래서 `key=0`의 DOM `<input>` 노드는 그대로 재사용되고, 사용자가 타이핑해 둔 `"A"`는 새로 맨 앞에 들어온 항목의 입력 칸에 그대로 남아 있게 됩니다.
+
+```tsx
+// 해결: 데이터의 고유하고 변하지 않는 id를 key로 사용
+function TodoInputs({ items }: { items: { id: string; text: string }[] }) {
+  return (
+    <ul>
+      {items.map((item) => (
+        <li key={item.id}>
+          <input defaultValue={item.text} />
+        </li>
+      ))}
+    </ul>
+  );
+}
+```
+
+`key={item.id}`로 바꾸면 기존 항목들의 `key`는 변하지 않고 새 항목의 `key`만 새로 생깁니다. React는 기존 DOM 노드를 제 항목 옆에 그대로 이동시키고, 새 항목에만 새 `<input>`을 만듭니다.
+
+## 2. 중간 항목을 지울 때 체크·포커스가 꼬이는 이유
+
+자식 컴포넌트가 내부 `useState`로 체크박스, 열림/닫힘 토글, 편집 모드 같은 UI 상태를 들고 있을 때도 같은 원리가 작동합니다. React 공식 문서(Preserving and Resetting State)가 설명하듯, 컴포넌트의 상태는 UI 트리상의 위치와 `key`에 묶여 보존됩니다.
+
+```tsx
+function Row({ label }: { label: string }) {
+  const [checked, setChecked] = useState(false);
+
+  return (
+    <li>
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={(e) => setChecked(e.target.checked)}
+      />
+      <span>{label}</span>
+    </li>
+  );
+}
+
+// 중간 항목을 삭제하면 다음 항목이 이전 항목의 key(인덱스)를 물려받음
+{items.map((item, index) => (
+  <Row key={index} label={item.label} />
+))}
+```
+
+`[A, B, C]`에서 `B(checked: true)`를 삭제하면 배열은 `[A, C]`가 됩니다. `index`가 `key`라면 React는 `key=1`이 사라진 것이 아니라 `key=2`가 사라지고 `key=1`의 `label`만 `"B"`에서 `"C"`로 바뀐 것으로 판단합니다. 결과적으로 삭제된 `B`의 체크 상태와 포커스가 `C`에 그대로 옮겨붙습니다.
+
+`key={item.id}`를 쓰면 React는 `B`의 `id`가 사라졌음을 정확히 알고 해당 컴포넌트 인스턴스를 언마운트합니다. `C`는 원래 자신의 `id`에 묶인 상태를 유지합니다.
+
+## 3. 정렬·필터 시 상태와 애니메이션 버그
+
+정렬이나 필터로 배열 순서가 자주 바뀌는 리스트는 `key={index}`의 문제가 가장 크게 드러나는 곳입니다. 순서가 바뀔 때마다 DOM 노드와 데이터 항목의 짝이 어긋나면서, CSS 트랜지션이나 임시 하이라이트 상태가 엉뚱한 행에 붙어 재생됩니다.
+
+```tsx
+// 정렬·필터 결과가 매번 달라지는 목록
+{sortedItems.map((item) => (
+  <li key={item.id} className="row-anim">
+    <Row label={item.label} />
+  </li>
+))}
+```
+
+이때 `key={Math.random()}`처럼 렌더 중에 매번 새로 만드는 값도 피해야 합니다. React는 모든 항목의 `key`가 바뀐 것으로 보고 매 렌더마다 기존 DOM과 상태를 전부 버린 뒤 새로 마운트하기 때문에, 입력 중이던 값이 날아가고 성능도 크게 떨어집니다.
+
+정리하면 `key`가 지켜야 할 원칙은 두 가지입니다.
+
+1. 형제 요소 사이에서 고유해야 합니다.
+2. 데이터가 같은 한 리렌더나 순서 변경에도 값이 바뀌지 않아야 합니다.
+
+백엔드 DB의 primary key나 생성 시점에 한 번 부여해 데이터에 보관하는 UUID처럼, 항목 자체에 붙어 있는 안정적인 id를 처음부터 `key`로 쓰는 편이 가장 안전합니다. `key`를 아예 생략하면 React가 내부적으로 배열 인덱스를 대신 쓰므로, 목록이 변할 가능성이 있다면 반드시 `key={item.id}`를 명시해 두는 것이 좋습니다.
+
+## 참고 문서
+
+- [React Docs — Rendering Lists](https://react.dev/learn/rendering-lists)
+- [React Docs — Preserving and Resetting State](https://react.dev/learn/preserving-and-resetting-state)
+- [React Legacy Docs — Reconciliation](https://legacy.reactjs.org/docs/reconciliation.html)
+- [MDN — Array.prototype.map()](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/map)
